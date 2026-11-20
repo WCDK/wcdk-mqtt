@@ -1,7 +1,6 @@
 package com.wcdk.mqtt.cluster;
 
 import com.wcdk.mqtt.config.MqttProperties;
-import io.netty.handler.codec.LineBasedFrameDecoder;
 import io.netty.handler.ssl.SslContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,8 +40,8 @@ class MqttClusterServer {
         }
         server = tcpServer
                 .doOnChannelInit((connection, channel, remoteAddress) ->
-                        // 换行分帧解码器放在管道最前，逐行产出集群事件
-                        channel.pipeline().addFirst("lineDecoder", new LineBasedFrameDecoder(maxFrameLength)))
+                        // 行解码器必须位于 TLS 处理器之后、Reactor 桥接之前
+                        ClusterFraming.addLineDecoder(channel, maxFrameLength))
                 .handle(manager::handleConnection)
                 .bindNow();
         log.info("集群通道启动成功，监听地址：{}:{}，TLS：{}",

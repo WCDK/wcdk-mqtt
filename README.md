@@ -496,6 +496,8 @@ quorum = expected-nodes / 2 + 1
 | 设计点 | 说明 |
 |--------|------|
 | 单写者串行化 | 集群连接与客户端连接的出站写入均由单写者锁串行化，避免 `FAIL_NON_SERIALIZED` 丢包 |
+| 行分帧 | 集群通道双向使用换行分帧解码器，任意大小的 JSON 帧被 TCP 拆分或合并时都不会截断、粘连 |
+| 认证前置 | 集群连接在 HELLO 认证通过前只允许握手报文，认证后重复握手直接断开，防止未认证事件注入 |
 | 有界缓冲 | 客户端出站 256 条、集群事件队列 4096 条，超限断开慢消费者，防止内存膨胀 |
 | 背压触发重同步 | 集群事件队列溢出时断开对等连接，重连后全量同步恢复一致性 |
 | 会话版本 | 会话状态版本以时间种子初始化，节点重启后新版本仍高于历史版本 |
@@ -515,7 +517,7 @@ quorum = expected-nodes / 2 + 1
 mvn test
 ```
 
-最近一次结果：**59 个测试全部通过**。
+最近一次结果：**66 个测试全部通过**。
 
 主要集成测试：
 
@@ -524,10 +526,13 @@ mvn test
 | `MqttProtocolIntegrationTest` | 连接、订阅、发布、QoS、保留消息、遗嘱等协议流程 |
 | `MqttClusterIntegrationTest` | 两节点握手、状态视图、跨节点发布与会话迁移 |
 | `MqttClusterAuthIntegrationTest` | 正确凭据握手成功、错误凭据持续拒绝 |
+| `MqttClusterHandshakeGateTest` | 认证前事件拒绝、重复握手断开、拆帧握手 |
+| `MqttClusterDialedFramingTest` | 拨号连接在响应帧被 TCP 拆分时仍能完成握手 |
 | `MqttSessionExpiryIntegrationTest` | MQTT 5 会话过期与清理 |
+| `MqttSessionExpiryNormalizationTest` | `0xFFFFFFFF` 永不过期语义的解析边界 |
 | `MqttAclIntegrationTest` | ACL 发布/订阅权限 |
 | `ConsoleApiIntegrationTest` | 控制台 REST API |
-| `MqttSessionRegistryRoutingTest` | 本地路由索引、远端订阅定向转发、统计缓存 |
+| `MqttSessionRegistryRoutingTest` | 本地路由索引、远端订阅定向转发、注册/移除串行化 |
 | `MqttRetainedStoreTest` | 保留消息版本合并、墓碑与版本时钟 |
 | `MqttClusterQuorumTest` | 多数派、发布缓冲、认证启动校验 |
 

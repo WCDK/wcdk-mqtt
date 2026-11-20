@@ -52,6 +52,13 @@ public class MqttClusterPeer {
     private volatile String advertisedAddress;
     /** 最后一次收到远端报文的时间 */
     private volatile long lastSeenMillis = System.currentTimeMillis();
+    /** 是否已通过集群握手认证，认证前除握手报文外的事件一律拒绝 */
+    @Getter
+    private volatile boolean authenticated;
+    /** 是否已收到过 HELLO */
+    private volatile boolean helloReceived;
+    /** 是否已收到过 HELLO_ACK */
+    private volatile boolean helloAckReceived;
     /** 是否已关闭 */
     @Getter
     private volatile boolean closed;
@@ -109,6 +116,36 @@ public class MqttClusterPeer {
     void setRemoteIdentity(String remoteNodeId, String advertisedAddress) {
         this.remoteNodeId = remoteNodeId;
         this.advertisedAddress = advertisedAddress;
+    }
+
+    /***
+    * 标记本连接已通过握手认证；认证前除握手报文外的事件一律拒绝。
+    * @author wcdk
+    ***/
+    void markAuthenticated() {
+        this.authenticated = true;
+    }
+
+    /***
+    * 记录一次握手报文，HELLO 与 HELLO_ACK 各自只允许出现一次，
+    * 用于拒绝重复握手与认证后的伪造握手。
+    * @author wcdk
+    * @param type 握手事件类型
+    * @return 首次出现返回 true，重复出现返回 false
+    ***/
+    boolean markHandshakeSeen(ClusterEventType type) {
+        if (type == ClusterEventType.HELLO) {
+            if (helloReceived) {
+                return false;
+            }
+            helloReceived = true;
+            return true;
+        }
+        if (helloAckReceived) {
+            return false;
+        }
+        helloAckReceived = true;
+        return true;
     }
 
     Sinks.Many<io.netty.buffer.ByteBuf> outboundSink() {

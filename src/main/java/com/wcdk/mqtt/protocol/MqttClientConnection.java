@@ -323,9 +323,19 @@ public class MqttClientConnection implements MqttConnectionHandle {
         if (!(property instanceof io.netty.handler.codec.mqtt.MqttProperties.IntegerProperty intProperty)) {
             return null;
         }
-        long value = intProperty.value();
-        // 0xFFFFFFFF 表示会话永不过期
-        return value == 0xFFFF_FFFFL ? Long.MAX_VALUE : Math.max(0, value);
+        // 0xFFFFFFFF 表示会话永不过期；Netty 以有符号 int 解码，必须先按无符号还原
+        return normalizeSessionExpiry(intProperty.value());
+    }
+
+    /***
+    * 归一化 Session Expiry Interval：0xFFFFFFFF 映射为永不过期，其余按无符号秒数处理。
+    * @author wcdk
+    * @param rawValue 属性原始值
+    * @return 会话过期秒数
+    ***/
+    static long normalizeSessionExpiry(long rawValue) {
+        long value = rawValue & 0xFFFF_FFFFL;
+        return value == 0xFFFF_FFFFL ? Long.MAX_VALUE : value;
     }
 
     /***

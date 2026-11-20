@@ -3,6 +3,9 @@ package com.wcdk.mqtt.core;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.wcdk.mqtt.config.MqttProperties;
 import org.junit.jupiter.api.BeforeEach;
@@ -255,6 +258,47 @@ class MqttSessionRegistryRoutingTest {
 
         registry.removeRemoteSnapshot("remote-b");
         assertThat(registry.remoteTargetNodes("shared/topic")).isEmpty();
+    }
+
+    /***
+    * 验证 remove 与 register 共用同一注册锁：remove 执行 detach 期间新会话注册必须等待，
+    * 避免旧连接的清理动作在新会话完成注册后覆盖其状态。
+    * @author wcdk
+    ***/
+    @Test
+    void removeShouldSerializeWithRegisterForSameClient() throws Exception {
+        String clientId = "serialize-" + java.util.UUID.randomUUID().toString().substring(0, 8);
+        CountDownLatch detachEntered = new CountDownLatch(1);
+        AtomicBoolean registerReturned = new AtomicBoolean(false);
+        AtomicBoolean registerReturnedDuringDetach = new AtomicBoolean(false);
+
+        MqttSession old = new MqttSession(clientId, true, null, "node-1") {
+            @Override
+            public void detach() {
+                detachEntered.countDown();
+                try {
+                    Thread.sleep(400L);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                // 注册锁生效时，新会话注册在 detach 返回前不可能完成
+                registerReturnedDuringDetach.set(registerReturned.get());
+            }
+        };
+        registry.register(old);
+
+        Thread remover = new Thread(() -> registry.remove(old), "session-remover");
+        remover.start();
+        assertThat(detachEntered.await(2, TimeUnit.SECONDS)).isTrue();
+
+        MqttSession replacement = new MqttSession(clientId, true, null, "node-1");
+        registry.register(replacement);
+        registerReturned.set(true);
+
+        remover.join(5000);
+        assertThat(remover.isAlive()).isFalse();
+        assertThat(registerReturnedDuringDetach).isFalse();
+        assertThat(registry.findByClientId(clientId)).isSameAs(replacement);
     }
 
     private MqttSession.SessionSnapshot remoteSnapshot(String clientId, String nodeId, String topicFilter) {

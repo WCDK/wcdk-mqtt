@@ -1,0 +1,27 @@
+wcdk-mqtt 测试基线记录
+日期: 2026-11-20
+命令: mvn test
+结果: BUILD SUCCESS (66 tests, 0 failures, 0 errors, 0 skipped)
+环境: OpenJDK 21 / Maven 3.9.11 / Spring Boot 3.5.16 / Windows PowerShell
+
+按测试类统计:
+com.wcdk.mqtt.cluster.MqttClusterAuthIntegrationTest            1    0    0    0    8.115
+com.wcdk.mqtt.cluster.MqttClusterDialedFramingTest              1    0    0    0    0.412
+com.wcdk.mqtt.cluster.MqttClusterHandshakeGateTest              3    0    0    0    0.486
+com.wcdk.mqtt.cluster.MqttClusterIntegrationTest                3    0    0    0    7.954
+com.wcdk.mqtt.cluster.MqttClusterQuorumTest                     5    0    0    0    0.009
+com.wcdk.mqtt.cluster.SerialTaskQueueTest                       3    0    0    0    0.008
+com.wcdk.mqtt.controller.ConsoleApiIntegrationTest              8    0    0    0    1.183
+com.wcdk.mqtt.core.MqttAclIntegrationTest                       1    0    0    0    4.104
+com.wcdk.mqtt.core.MqttMessageLogTest                           2    0    0    0    0.002
+com.wcdk.mqtt.core.MqttRetainedStoreTest                        4    0    0    0    0.004
+com.wcdk.mqtt.core.MqttSessionRegistryRoutingTest              12    0    0    0    0.422
+com.wcdk.mqtt.core.MqttSessionSnapshotVersionTest               2    0    0    0    0.001
+com.wcdk.mqtt.core.MqttSessionTest                              8    0    0    0    0.009
+com.wcdk.mqtt.protocol.MqttPipelineSpikeTest                    1    0    0    0    0.334
+com.wcdk.mqtt.protocol.MqttProtocolIntegrationTest              7    0    0    0   12.596
+com.wcdk.mqtt.protocol.MqttSessionExpiryIntegrationTest         3    0    0    0    2.256
+com.wcdk.mqtt.protocol.MqttSessionExpiryNormalizationTest       2    0    0    0    0.001
+
+合计: 17 个测试类 / 66 个用例
+列含义: 用例数 / 失败 / 错误 / 跳过 / 耗时(秒)

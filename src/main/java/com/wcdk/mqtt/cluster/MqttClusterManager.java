@@ -484,6 +484,21 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     * @param event 事件
     ***/
     private void routeEvent(MqttClusterPeer peer, ClusterEvent event) {
+        if (event.type() == ClusterEventType.HELLO || event.type() == ClusterEventType.HELLO_ACK) {
+            // 握手报文每类只允许一次，认证后再收到握手视为协议违规或伪造
+            if (!peer.markHandshakeSeen(event.type())) {
+                log.warn("集群连接重复发送握手报文已断开，远端节点：{}，类型：{}",
+                        peer.remoteNodeId(), event.type());
+                peer.close();
+                return;
+            }
+        } else if (!peer.isAuthenticated()) {
+            // 认证前只允许握手报文，任何业务事件都不得进入路由，防止未认证注入
+            log.warn("集群连接在完成握手认证前发送事件已丢弃并断开，远端地址：{}，事件类型：{}",
+                    peer.advertisedAddress(), event.type());
+            peer.close();
+            return;
+        }
         Map<String, Object> payload = event.payload();
         switch (event.type()) {
             case HELLO, HELLO_ACK -> handleHello(peer, payload, event.type());
@@ -530,6 +545,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             peer.close();
             return;
         }
+        peer.markAuthenticated();
         String remoteNodeId = nodeIdValue.toString();
         String advertised = payload.get("advertiseAddress") == null ? null : payload.get("advertiseAddress").toString();
         if (remoteNodeId.equals(nodeId)) {
@@ -1230,6 +1246,15 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     }
 
     /***
+    * 集群单帧长度上限：按消息负载上限放宽，容纳 Base64 编码后的集群事件。
+    * @author wcdk
+    * @return 帧长上限
+    ***/
+    private int clusterMaxFrameLength() {
+        return Math.max(1024 * 1024, properties.getBroker().getMaxPayloadSize() * 2 + 64 * 1024);
+    }
+
+    /***
     * 主动拨号连接对等节点，失败仅告警等待下一轮。
     * @author wcdk
     * @param address 对等地址 host:port
@@ -1256,7 +1281,11 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             TcpClient client = TcpClient.create()
                     .host(host)
                     .port(port)
-                    .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 3000);
+                    .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 3000)
+                    // 拨号侧同样需要行分帧：asString 只保证按网络读事件切分，不保证一行一帧，
+                    // 缺少解码器时大帧或拆包会被截断，导致集群事件静默丢失
+                    .doOnChannelInit((connection, channel, remoteAddress) ->
+                            ClusterFraming.addLineDecoder(channel, clusterMaxFrameLength()));
             SslContext clientSsl = clusterClientSslContext;
             if (clientSsl != null) {
                 client = client.secure(spec -> spec.sslContext(clientSsl));

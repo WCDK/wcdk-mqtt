@@ -211,21 +211,25 @@ public class MqttSessionRegistry {
         if (session == null) {
             return null;
         }
-        MqttSession current = localSessions.get(session.clientId());
-        if (current != session) {
-            return null;
+        // 与 register/forceRemove/releaseForClaim 共用同一注册锁，
+        // 避免会话被新连接接管后仍被旧连接的清理逻辑删掉路由索引与离线缓冲
+        synchronized (registrationLock(session.clientId())) {
+            MqttSession current = localSessions.get(session.clientId());
+            if (current != session) {
+                return null;
+            }
+            session.detach();
+            if (session.persistsAfterDisconnect()) {
+                // 持久会话保留注册信息，继续为它缓冲离线消息，到过期时间由巡检移除
+                notifySessionChanged(session);
+            } else {
+                localSessions.remove(session.clientId(), session);
+                pendingOffline.remove(session.clientId());
+                removeRemoteSnapshot(session.clientId());
+                notifySessionRemoved(session);
+            }
+            return session;
         }
-        session.detach();
-        if (session.persistsAfterDisconnect()) {
-            // 持久会话保留注册信息，继续为它缓冲离线消息，到过期时间由巡检移除
-            notifySessionChanged(session);
-        } else {
-            localSessions.remove(session.clientId(), session);
-            pendingOffline.remove(session.clientId());
-            removeRemoteSnapshot(session.clientId());
-            notifySessionRemoved(session);
-        }
-        return session;
     }
 
     /***
@@ -240,16 +244,19 @@ public class MqttSessionRegistry {
             if (!session.isSessionExpired(now)) {
                 continue;
             }
-            MqttSession current = localSessions.get(session.clientId());
-            if (current != session) {
-                continue;
+            // 每个会话单独持注册锁：扫描期间若该客户端重连，新会话不会被误删
+            synchronized (registrationLock(session.clientId())) {
+                MqttSession current = localSessions.get(session.clientId());
+                if (current != session) {
+                    continue;
+                }
+                localSessions.remove(session.clientId(), session);
+                pendingOffline.remove(session.clientId());
+                removeRemoteSnapshot(session.clientId());
+                session.detach();
+                notifySessionRemoved(session);
+                expired.add(session);
             }
-            localSessions.remove(session.clientId(), session);
-            pendingOffline.remove(session.clientId());
-            removeRemoteSnapshot(session.clientId());
-            session.detach();
-            notifySessionRemoved(session);
-            expired.add(session);
         }
         return expired;
     }
