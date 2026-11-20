@@ -509,14 +509,60 @@ public class MqttSession {
         return snapshot;
     }
 
-    public void restoreOffline(List<MqttBrokerMessage> messages) {
-        if (messages == null) {
+    /***
+    * 返回离线队列的只读副本，供会话迁移时转交给接管节点。
+    * @author wcdk
+    * @return 按入队顺序排列的消息副本
+    ***/
+    public synchronized List<MqttBrokerMessage> offlineQueueSnapshot() {
+        return new ArrayList<>(offlineQueue);
+    }
+
+    /***
+    * 判断离线队列是否已包含指定消息，用于合并快照与迁移队列时去重。
+    * @author wcdk
+    * @param messageId 消息 ID
+    * @return 已存在返回 true
+    ***/
+    public synchronized boolean hasOfflineMessage(String messageId) {
+        if (messageId == null) {
+            return false;
+        }
+        for (MqttBrokerMessage message : offlineQueue) {
+            if (messageId.equals(message.messageId())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /***
+    * 合并离线消息并按容量裁剪：按消息 ID 去重，保持既有消息顺序，新消息追加在队尾。
+    * @author wcdk
+    * @param messages 待合并消息
+    ***/
+    public synchronized void mergeOfflineMessages(List<MqttBrokerMessage> messages) {
+        if (messages == null || messages.isEmpty()) {
             return;
         }
+        int capacity = Math.max(1, maxOfflineCapacity);
         for (MqttBrokerMessage message : messages) {
+            if (message == null || hasOfflineMessage(message.messageId())) {
+                continue;
+            }
             offlineQueue.add(message);
-            offlineQueueDepth.incrementAndGet();
+            int depth = offlineQueueDepth.incrementAndGet();
+            while (depth > capacity) {
+                if (pollOffline() == null) {
+                    break;
+                }
+                depth = offlineQueueDepth.get();
+            }
         }
+    }
+
+    public void restoreOffline(List<MqttBrokerMessage> messages) {
+        mergeOfflineMessages(messages);
     }
 
     /***
@@ -689,7 +735,28 @@ public class MqttSession {
             inboundList.add(item);
         }
         snapshot.setInboundQos2(inboundList);
+        List<SnapshotMessage> offlineList = new ArrayList<>();
+        for (MqttBrokerMessage queued : offlineQueue) {
+            offlineList.add(toSnapshotMessage(queued));
+        }
+        snapshot.setOfflineQueue(offlineList);
         return snapshot;
+    }
+
+    /***
+    * 把离线/待确认消息编码为快照条目，保留消息 ID 以便迁移合并时去重。
+    * @author wcdk
+    * @param message 消息
+    * @return 快照条目
+    ***/
+    private static SnapshotMessage toSnapshotMessage(MqttBrokerMessage message) {
+        SnapshotMessage item = new SnapshotMessage();
+        item.setMessageId(message.messageId());
+        item.setTopic(message.topic());
+        item.setPayload(java.util.Base64.getEncoder().encodeToString(message.payload()));
+        item.setQos(message.qos());
+        item.setRetained(message.retained());
+        return item;
     }
 
     /***
@@ -731,6 +798,17 @@ public class MqttSession {
                 }
             }
         }
+        // 离线队列随快照迁移：旧节点快照无该字段时按空队列处理，后续由 OFFLINE_TRANSFER 补齐
+        if (snapshot.getOfflineQueue() != null) {
+            List<MqttBrokerMessage> restored = new ArrayList<>(snapshot.getOfflineQueue().size());
+            for (SnapshotMessage item : snapshot.getOfflineQueue()) {
+                MqttBrokerMessage message = decodeMessage(item);
+                if (message != null) {
+                    restored.add(message);
+                }
+            }
+            mergeOfflineMessages(restored);
+        }
         packetIdSequence.set(Math.max(0, snapshot.getPacketIdSequence()));
         // 接管远端状态后沿用其版本，保证后续本地变更版本继续单调
         stateVersion.updateAndGet(current -> Math.max(current, snapshot.getStateVersion()));
@@ -749,7 +827,7 @@ public class MqttSession {
             log.warn("会话快照负载解码失败，包ID：{}，异常信息：{}", item.getPacketId(), ex.getMessage());
             return null;
         }
-        return new MqttBrokerMessage(null, item.getTopic(), body, item.getQos(), item.isRetained());
+        return new MqttBrokerMessage(item.getMessageId(), item.getTopic(), body, item.getQos(), item.isRetained());
     }
 
     /***
@@ -832,6 +910,8 @@ public class MqttSession {
         private int packetIdSequence;
         private List<SnapshotMessage> outboundPending = new ArrayList<>();
         private List<SnapshotMessage> inboundQos2 = new ArrayList<>();
+        /** 离线队列随快照迁移，旧节点无该字段时为 null，按空队列处理 */
+        private List<SnapshotMessage> offlineQueue = new ArrayList<>();
 
         /***
         * 判断快照对应会话断开后是否仍保留在对端注册表。
@@ -859,6 +939,8 @@ public class MqttSession {
     @lombok.Data
     public static class SnapshotMessage {
         private int packetId;
+        /** 消息 ID，迁移合并时用于去重；旧节点快照可能为空 */
+        private String messageId;
         private String topic;
         private String payload;
         private int qos;

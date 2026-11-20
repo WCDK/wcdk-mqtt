@@ -1,6 +1,7 @@
 package com.wcdk.mqtt.cluster;
 
 import com.wcdk.mqtt.config.MqttProperties;
+import io.netty.channel.ChannelOption;
 import io.netty.handler.ssl.SslContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,7 +35,9 @@ class MqttClusterServer {
         int maxFrameLength = Math.max(1024 * 1024, properties.getBroker().getMaxPayloadSize() * 2 + 64 * 1024);
         TcpServer tcpServer = TcpServer.create()
                 .host(properties.getCluster().getBindHost())
-                .port(properties.getCluster().getBindPort());
+                .port(properties.getCluster().getBindPort())
+                // 允许在 TIME_WAIT 状态复用端口，避免节点重启或测试重跑时短暂无法绑定
+                .option(ChannelOption.SO_REUSEADDR, true);
         if (sslContext != null) {
             tcpServer = tcpServer.secure(spec -> spec.sslContext(sslContext));
         }

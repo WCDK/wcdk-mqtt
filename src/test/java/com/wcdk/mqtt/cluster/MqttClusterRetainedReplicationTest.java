@@ -1,5 +1,7 @@
 package com.wcdk.mqtt.cluster;
 
+import java.io.IOException;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
@@ -18,6 +20,8 @@ import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -33,17 +37,34 @@ import static org.junit.jupiter.api.Assertions.fail;
         "wcdk.mqtt.cluster.enabled=true",
         "wcdk.mqtt.cluster.node-id=node-a",
         "wcdk.mqtt.cluster.bind-host=127.0.0.1",
-        "wcdk.mqtt.cluster.bind-port=38911",
         "wcdk.mqtt.cluster.advertise-host=127.0.0.1",
-        "wcdk.mqtt.cluster.peers[0]=127.0.0.1:38912",
         "wcdk.mqtt.cluster.reconnect-delay-millis=1000",
         "wcdk.mqtt.cluster.username=cluster-user",
         "wcdk.mqtt.cluster.password=cluster-secret"
 })
 class MqttClusterRetainedReplicationTest {
 
+    /** 集群端口动态分配，避免上次测试残留的 TIME_WAIT 导致绑定失败 */
+    private static final int CLUSTER_PORT_A = freePort();
+    private static final int CLUSTER_PORT_B = freePort();
+
     /** 等待集群握手与消息同步的最长毫秒数 */
     private static final long SYNC_TIMEOUT_MILLIS = 15000;
+
+    private static int freePort() {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            socket.setReuseAddress(true);
+            return socket.getLocalPort();
+        } catch (IOException ex) {
+            throw new IllegalStateException("无法分配测试集群端口", ex);
+        }
+    }
+
+    @DynamicPropertySource
+    static void clusterProperties(DynamicPropertyRegistry registry) {
+        registry.add("wcdk.mqtt.cluster.bind-port", () -> CLUSTER_PORT_A);
+        registry.add("wcdk.mqtt.cluster.peers[0]", () -> "127.0.0.1:" + CLUSTER_PORT_B);
+    }
 
     @Autowired
     private MqttClusterManager clusterManagerA;
@@ -72,9 +93,9 @@ class MqttClusterRetainedReplicationTest {
                         "--wcdk.mqtt.cluster.enabled=true",
                         "--wcdk.mqtt.cluster.node-id=node-b",
                         "--wcdk.mqtt.cluster.bind-host=127.0.0.1",
-                        "--wcdk.mqtt.cluster.bind-port=38912",
+                        "--wcdk.mqtt.cluster.bind-port=" + CLUSTER_PORT_B,
                         "--wcdk.mqtt.cluster.advertise-host=127.0.0.1",
-                        "--wcdk.mqtt.cluster.peers[0]=127.0.0.1:38911",
+                        "--wcdk.mqtt.cluster.peers[0]=127.0.0.1:" + CLUSTER_PORT_A,
                         "--wcdk.mqtt.cluster.reconnect-delay-millis=1000",
                         "--wcdk.mqtt.cluster.username=cluster-user",
                         "--wcdk.mqtt.cluster.password=cluster-secret"

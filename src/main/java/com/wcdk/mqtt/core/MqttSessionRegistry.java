@@ -125,6 +125,18 @@ public class MqttSessionRegistry {
         synchronized List<MqttBrokerMessage> snapshot() {
             return new ArrayList<>(queue);
         }
+
+        synchronized boolean contains(String messageId) {
+            if (messageId == null) {
+                return false;
+            }
+            for (MqttBrokerMessage message : queue) {
+                if (messageId.equals(message.messageId())) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /** 会话删除墓碑保留时长，默认 7 天，可由集群配置覆盖 */
@@ -243,6 +255,10 @@ public class MqttSessionRegistry {
         }
         MqttBrokerMessage message;
         while ((message = buffered.poll()) != null) {
+            // 快照迁移可能已包含同一条消息，按消息 ID 去重避免重复投递
+            if (session.hasOfflineMessage(message.messageId())) {
+                continue;
+            }
             int subscriptionQos = session.maxSubscriptionQos(message.topic());
             if (subscriptionQos < 0) {
                 continue;
@@ -1094,6 +1110,26 @@ public class MqttSessionRegistry {
             // 不触发 onSessionRemoved 广播：会话并未销毁而是迁移，广播 SESSION_REMOVE
             // 会误删其他节点刚同步来的远端快照
             return true;
+        }
+    }
+
+    /***
+    * 合并其他节点转交的离线消息到待接入缓冲，按消息 ID 去重并受条数上限约束。
+    * @author wcdk
+    * @param clientId 客户端 ID
+    * @param messages 转交的离线消息
+    ***/
+    public void mergePendingOffline(String clientId, List<MqttBrokerMessage> messages) {
+        if (clientId == null || clientId.isBlank() || messages == null || messages.isEmpty()) {
+            return;
+        }
+        OfflineBuffer buffer = pendingOffline.computeIfAbsent(clientId, key -> new OfflineBuffer());
+        int maxCapacity = Math.max(1, properties.getBroker().getMaxOfflineMessages());
+        for (MqttBrokerMessage message : messages) {
+            if (message == null || buffer.contains(message.messageId())) {
+                continue;
+            }
+            buffer.add(message, maxCapacity);
         }
     }
 

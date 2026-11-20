@@ -27,5 +27,7 @@ public enum ClusterEventType {
     /** 保留消息全量同步 */
     RETAINED_SYNC,
     /** 离线缓冲清理通知，会话在其他节点上线时触发 */
-    OFFLINE_CLEAR
+    OFFLINE_CLEAR,
+    /** 会话接管时原属主节点转交离线队列 */
+    SESSION_OFFLINE_TRANSFER
 }

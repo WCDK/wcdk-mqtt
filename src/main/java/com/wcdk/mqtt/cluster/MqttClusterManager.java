@@ -513,12 +513,13 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
                 }
             }
             case PUBLISH -> handleClusterPublish(payload);
-            case SESSION_UPSERT -> handleSessionUpsert(payload);
+            case SESSION_UPSERT -> handleSessionUpsert(peer, payload);
             case SESSION_BATCH -> handleSessionBatch(payload);
             case SESSION_CLAIM -> handleSessionClaim(payload);
             case SESSION_REMOVE -> handleSessionRemove(payload);
             case KICK -> handleKick(payload);
             case RETAINED_SYNC -> handleRetainedSync(payload);
+            case SESSION_OFFLINE_TRANSFER -> handleOfflineTransfer(payload);
             case OFFLINE_CLEAR -> {
                 Object clientId = payload.get("clientId");
                 if (clientId != null) {
@@ -801,9 +802,10 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     /***
     * 处理会话状态同步，更新远端会话快照。
     * @author wcdk
+    * @param peer 发送事件的连接，用于接管时回传离线队列
     * @param payload 事件负载
     ***/
-    private void handleSessionUpsert(Map<String, Object> payload) {
+    private void handleSessionUpsert(MqttClusterPeer peer, Map<String, Object> payload) {
         Object snapshotValue = payload.get("snapshot");
         if (snapshotValue == null) {
             return;
@@ -815,13 +817,42 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         }
         // C3：合并归属声明后，先释放本地副本再登记远端快照，避免同名会话双在线
         if (Boolean.TRUE.equals(payload.get("claim"))) {
-            claimLocalSession(snapshot.getClientId());
+            claimLocalSession(snapshot.getClientId(), peer);
         }
         registry.putRemoteSnapshot(snapshot);
         if (snapshot.isOnline()) {
             // 会话已在属主节点上线，本节点的离线缓冲交由属主节点负责
             registry.clearPendingOffline(snapshot.getClientId());
         }
+    }
+
+    /***
+    * 处理会话接管时原属主节点转交的离线队列：本地已接入则合并后立即投递，
+    * 尚未接入则进入待接入缓冲，等 register 时统一冲刷。
+    * @author wcdk
+    * @param payload 事件负载
+    ***/
+    private void handleOfflineTransfer(Map<String, Object> payload) {
+        Object clientIdValue = payload.get("clientId");
+        if (clientIdValue == null || clientIdValue.toString().isBlank()) {
+            return;
+        }
+        String clientId = clientIdValue.toString();
+        List<MqttBrokerMessage> messages = decodeSnapshotMessages(payload.get("messages"));
+        if (messages.isEmpty()) {
+            return;
+        }
+        MqttSession local = registry.findByClientId(clientId);
+        if (local == null) {
+            registry.mergePendingOffline(clientId, messages);
+            return;
+        }
+        local.mergeOfflineMessages(messages);
+        if (local.isActive()) {
+            // 客户端已连接本节点，转交的离线消息需立即重放
+            local.drainOfflineQueue();
+        }
+        log.debug("已接收会话迁移的离线队列，客户端ID：{}，数量：{}", clientId, messages.size());
     }
 
     /***
@@ -852,20 +883,96 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     }
 
     /***
-    * 释放本地同名会话副本，交由其他节点接管。
+    * 释放本地同名会话副本，交由其他节点接管；会话离线时先把离线队列转交给接管节点。
     * @author wcdk
     * @param clientId 客户端 ID
+    * @param originPeer 发起接管的连接，为空表示旧版 SESSION_CLAIM，无法回传队列
     ***/
-    private void claimLocalSession(String clientId) {
+    private void claimLocalSession(String clientId, MqttClusterPeer originPeer) {
         MqttSession local = registry.findByClientId(clientId);
         if (local == null) {
             return;
         }
+        // 释放会话会清空其离线队列，先复制一份用于转交
+        List<MqttBrokerMessage> offline = local.offlineQueueSnapshot();
         if (local.isActive()) {
             log.info("客户端已接入其他节点，本节点断开本地连接，客户端ID：{}", clientId);
             local.closeConnection();
         }
+        if (!offline.isEmpty()) {
+            if (originPeer == null || !sendOfflineTransfer(originPeer, clientId, offline)) {
+                log.warn("会话接管时离线队列未能转交，客户端ID：{}，消息数：{}", clientId, offline.size());
+            } else {
+                log.debug("已转交会话离线队列，客户端ID：{}，消息数：{}", clientId, offline.size());
+            }
+        }
         registry.releaseForClaim(clientId);
+    }
+
+    /***
+    * 把原属主节点的离线队列转交给接管节点。
+    * @author wcdk
+    * @param peer 接管节点连接
+    * @param clientId 客户端 ID
+    * @param messages 离线消息
+    * @return 事件已被对等连接接受返回 true
+    ***/
+    private boolean sendOfflineTransfer(MqttClusterPeer peer, String clientId, List<MqttBrokerMessage> messages) {
+        if (peer == null || peer.isClosed()) {
+            return false;
+        }
+        List<Map<String, Object>> items = new ArrayList<>(messages.size());
+        for (MqttBrokerMessage message : messages) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("messageId", message.messageId());
+            item.put("topic", message.topic());
+            item.put("payload", Base64.getEncoder().encodeToString(message.payload()));
+            item.put("qos", message.qos());
+            item.put("retained", message.retained());
+            items.add(item);
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("clientId", clientId);
+        payload.put("messages", items);
+        return peer.send(ClusterEventType.SESSION_OFFLINE_TRANSFER, payload);
+    }
+
+    /***
+    * 解码迁移事件中的离线消息列表，字段与 SessionSnapshot.SnapshotMessage 保持一致。
+    * @author wcdk
+    * @param value 事件中的消息列表
+    * @return 解码后的消息，非法条目被忽略
+    ***/
+    private List<MqttBrokerMessage> decodeSnapshotMessages(Object value) {
+        List<MqttBrokerMessage> messages = new ArrayList<>();
+        if (!(value instanceof List<?> items)) {
+            return messages;
+        }
+        for (Object item : items) {
+            if (!(item instanceof Map<?, ?> map)) {
+                continue;
+            }
+            Object topicValue = map.get("topic");
+            if (topicValue == null || topicValue.toString().isBlank()) {
+                continue;
+            }
+            byte[] body;
+            Object payloadValue = map.get("payload");
+            try {
+                body = payloadValue == null || payloadValue.toString().isBlank()
+                        ? new byte[0]
+                        : Base64.getDecoder().decode(payloadValue.toString());
+            } catch (IllegalArgumentException ex) {
+                log.warn("会话迁移离线消息负载解码失败，主题：{}，异常信息：{}", topicValue, ex.getMessage());
+                continue;
+            }
+            int qos = map.get("qos") instanceof Number number ? number.intValue() : 1;
+            boolean retained = Boolean.TRUE.equals(map.get("retained"));
+            Object messageId = map.get("messageId");
+            messages.add(new MqttBrokerMessage(messageId == null ? null : messageId.toString(),
+                    topicValue.toString(), body, qos, retained));
+        }
+        return messages;
     }
 
     /***
@@ -880,7 +987,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             return;
         }
         String clientId = clientIdValue.toString();
-        claimLocalSession(clientId);
+        claimLocalSession(clientId, null);
         log.debug("已释放本地会话副本，交由属主节点维护，客户端ID：{}", clientId);
     }
 

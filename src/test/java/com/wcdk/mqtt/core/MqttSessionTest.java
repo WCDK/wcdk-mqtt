@@ -144,6 +144,43 @@ class MqttSessionTest {
     }
 
     /***
+    * 验证快照携带离线队列并保留消息 ID，恢复与合并时按消息 ID 去重。
+    * @author wcdk
+    ***/
+    @Test
+    void snapshotShouldCarryOfflineQueueAndMergeWithoutDuplicates() {
+        MqttSession source = new MqttSession("offline-snapshot", false, null, "node-1");
+        MqttBrokerMessage first = new MqttBrokerMessage("msg-1", "offline/snapshot",
+                "one".getBytes(StandardCharsets.UTF_8), 1, false);
+        MqttBrokerMessage second = new MqttBrokerMessage("msg-2", "offline/snapshot",
+                "two".getBytes(StandardCharsets.UTF_8), 1, false);
+        source.enqueueOffline(first, 10);
+        source.enqueueOffline(second, 10);
+
+        MqttSession.SessionSnapshot snapshot = source.snapshot();
+        assertThat(snapshot.getOfflineQueue()).hasSize(2);
+        assertThat(snapshot.getOfflineQueue()).extracting(MqttSession.SnapshotMessage::getMessageId)
+                .containsExactly("msg-1", "msg-2");
+
+        MqttSession target = new MqttSession("offline-snapshot", false, null, "node-2");
+        target.setMaxOfflineCapacity(10);
+        target.restoreSnapshot(snapshot);
+        assertThat(target.offlineQueueSize()).isEqualTo(2);
+        assertThat(target.offlineQueueSnapshot()).extracting(MqttBrokerMessage::topic)
+                .containsExactly("offline/snapshot", "offline/snapshot");
+
+        // 快照重复合并与转交队列合并都不应产生重复消息
+        target.mergeOfflineMessages(source.offlineQueueSnapshot());
+        assertThat(target.offlineQueueSize()).isEqualTo(2);
+
+        target.mergeOfflineMessages(List.of(new MqttBrokerMessage("msg-3", "offline/snapshot",
+                "three".getBytes(StandardCharsets.UTF_8), 1, false)));
+        assertThat(target.offlineQueueSize()).isEqualTo(3);
+        assertThat(target.hasOfflineMessage("msg-1")).isTrue();
+        assertThat(target.hasOfflineMessage("msg-3")).isTrue();
+    }
+
+    /***
     * 验证离线队列计数随入队、裁剪、抽取与恢复保持一致。
     * @author wcdk
     ***/
