@@ -834,7 +834,11 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         }
         // C3：合并归属声明后，先释放本地副本再登记远端快照，避免同名会话双在线
         if (Boolean.TRUE.equals(payload.get("claim"))) {
-            claimLocalSession(snapshot.getClientId(), peer);
+            // 跳过过期声明：本地会话版本更新说明对端快照已陈旧，不能据此踢掉本地新连接
+            if (!claimLocalSession(snapshot.getClientId(), snapshot.getStateVersion(),
+                    snapshot.getOwnerNodeId(), peer)) {
+                return;
+            }
         }
         registry.putRemoteSnapshot(snapshot);
         if (snapshot.isOnline()) {
@@ -925,14 +929,23 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
 
     /***
     * 释放本地同名会话副本，交由其他节点接管；会话离线时先把离线队列转交给接管节点。
+    * 先做版本裁决再关闭本地连接：更旧的迟到声明不得踢掉本地新连接。
     * @author wcdk
     * @param clientId 客户端 ID
+    * @param version 声明方携带的会话状态版本，0 表示旧节点无版本声明
+    * @param ownerNodeId 声明方节点 ID
     * @param originPeer 发起接管的连接，为空表示旧版 SESSION_CLAIM，无法回传队列
+    * @return 本地已让位或本无会话返回 true，忽略过期声明返回 false
     ***/
-    private void claimLocalSession(String clientId, MqttClusterPeer originPeer) {
+    private boolean claimLocalSession(String clientId, long version, String ownerNodeId, MqttClusterPeer originPeer) {
         MqttSession local = registry.findByClientId(clientId);
         if (local == null) {
-            return;
+            return true;
+        }
+        if (!shouldAcceptClaim(local.isActive(), local.stateVersion(), local.ownerNodeId(), version, ownerNodeId)) {
+            log.debug("忽略过期的会话归属声明，客户端ID：{}，本地版本：{}，声明版本：{}，本地节点：{}，声明节点：{}",
+                    clientId, local.stateVersion(), version, local.ownerNodeId(), ownerNodeId);
+            return false;
         }
         // 释放会话会清空其离线队列，先复制一份用于转交
         List<MqttBrokerMessage> offline = local.offlineQueueSnapshot();
@@ -948,6 +961,38 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             }
         }
         registry.releaseForClaim(clientId);
+        return true;
+    }
+
+    /***
+    * 归属声明版本裁决：版本高者胜出；版本相同按节点 ID 字典序，较小节点胜出，
+    * 保证双节点互发声明时裁定结果稳定、不出现互踢乒乓。
+    * 旧节点无版本声明（0）时，仅当本地会话已离线才让位，避免误踢新连接。
+    * @author wcdk
+    * @param localActive 本地会话是否在线
+    * @param localVersion 本地会话状态版本
+    * @param localOwner 本地会话属主节点 ID
+    * @param remoteVersion 声明方会话状态版本
+    * @param remoteOwner 声明方节点 ID
+    * @return 本地应让位返回 true
+    ***/
+    static boolean shouldAcceptClaim(boolean localActive, long localVersion, String localOwner,
+                                     long remoteVersion, String remoteOwner) {
+        if (remoteVersion <= 0) {
+            return !localActive;
+        }
+        if (localVersion > remoteVersion) {
+            return false;
+        }
+        if (localVersion < remoteVersion) {
+            return true;
+        }
+        if (remoteOwner == null || remoteOwner.isBlank()) {
+            // 版本相同但声明方未给出节点 ID，无法裁决，保守忽略
+            return false;
+        }
+        String localNode = localOwner == null ? "" : localOwner;
+        return remoteOwner.compareTo(localNode) < 0;
     }
 
     /***
@@ -1028,8 +1073,13 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             return;
         }
         String clientId = clientIdValue.toString();
-        claimLocalSession(clientId, null);
-        log.debug("已释放本地会话副本，交由属主节点维护，客户端ID：{}", clientId);
+        Long version = parseVersion(payload.get("stateVersion"));
+        Object ownerValue = payload.get("ownerNodeId");
+        String ownerNodeId = ownerValue == null ? null : ownerValue.toString();
+        // 旧版节点不带版本与属主：仅当本地会话已离线时才让位，避免误踢新连接
+        if (claimLocalSession(clientId, version == null ? 0L : version, ownerNodeId, null)) {
+            log.debug("已释放本地会话副本，交由属主节点维护，客户端ID：{}", clientId);
+        }
     }
 
     /***
