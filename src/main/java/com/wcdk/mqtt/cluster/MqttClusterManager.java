@@ -91,6 +91,10 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     private final Map<String, Deque<MqttBrokerMessage>> pendingPeerPublishes = new ConcurrentHashMap<>();
     /** 因缓冲容量不足丢弃的跨节点发布消息数 */
     private final AtomicLong droppedClusterPublishes = new AtomicLong();
+    /** 保留消息全量广播次数，供控制台观测 */
+    private final AtomicLong retainedBroadcastCount = new AtomicLong();
+    /** 普通消息定向转发次数，供控制台观测 */
+    private final AtomicLong directedBroadcastCount = new AtomicLong();
     /** 集群服务端/客户端 TLS 上下文，未启用 TLS 时为空 */
     private volatile SslContext clusterServerSslContext;
     private volatile SslContext clusterClientSslContext;
@@ -940,8 +944,8 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     }
 
     /***
-    * 按远端订阅索引定向转发消息，仅发送给存在匹配订阅者（含离线持久会话）的节点，
-    * 避免无订阅者时仍向全部对等节点广播造成的带宽放大。
+    * 转发发布消息：保留消息向全部在线对等节点复制，普通消息按远端订阅索引定向转发。
+    * 保留消息必须让无订阅者的节点也持有副本，否则只能等待对等连接重连后的全量同步补齐。
     * @author wcdk
     * @param message 消息
     ***/
@@ -949,12 +953,25 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         if (!running || message == null) {
             return;
         }
+        // 负载构造（Base64）延迟到编码线程，多个对等节点共享同一份结果
+        Supplier<Map<String, Object>> payload = new LazyPayloadSupplier(() -> messagePayload(message));
+        if (message.retained()) {
+            // 保留消息（含空负载删除墓碑）全量广播，保证每个节点都能独立响应后续订阅
+            retainedBroadcastCount.incrementAndGet();
+            for (Map.Entry<String, MqttClusterPeer> entry : peers.entrySet()) {
+                MqttClusterPeer peer = entry.getValue();
+                if (peer == null || peer.isClosed() || !peer.send(ClusterEventType.PUBLISH, payload)) {
+                    // 节点断开或出站队列已满：暂存到该节点缓冲，重连后补发，避免消息静默丢失
+                    bufferPendingPublish(entry.getKey(), message);
+                }
+            }
+            return;
+        }
         Set<String> targetNodes = registry.remoteTargetNodes(message.topic());
         if (targetNodes.isEmpty()) {
             return;
         }
-        // 负载构造（Base64）延迟到编码线程，多个对等节点共享同一份结果
-        Supplier<Map<String, Object>> payload = new LazyPayloadSupplier(() -> messagePayload(message));
+        directedBroadcastCount.incrementAndGet();
         for (String targetNodeId : targetNodes) {
             MqttClusterPeer peer = peers.get(targetNodeId);
             if (peer == null || peer.isClosed() || !peer.send(ClusterEventType.PUBLISH, payload)) {
@@ -962,6 +979,24 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
                 bufferPendingPublish(targetNodeId, message);
             }
         }
+    }
+
+    /***
+    * 保留消息全量广播累计次数。
+    * @author wcdk
+    * @return 广播次数
+    ***/
+    public long retainedBroadcastCount() {
+        return retainedBroadcastCount.get();
+    }
+
+    /***
+    * 普通消息定向转发累计次数。
+    * @author wcdk
+    * @return 转发次数
+    ***/
+    public long directedBroadcastCount() {
+        return directedBroadcastCount.get();
     }
 
     /***
