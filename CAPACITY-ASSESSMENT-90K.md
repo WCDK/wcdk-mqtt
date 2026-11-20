@@ -56,6 +56,7 @@
 | C6 | 离线队列默认 1000 条 | 9k 离线会话最坏 4.6GB | 降到 100 条 |
 | C7 | 每连接出站缓冲默认 4096 | 慢消费者放大内存 | 降到 256 |
 | C8 | `max-payload-size=1MB` | 大消息攻击面 | 按业务降到 8–64KB |
+| C9 | `deliver` → `bufferForRemoteSessions` 遍历全部远端快照 | 每条 QoS>0 消息 O(远端快照数)，9 万规模下约 5 亿次匹配/秒 | ✅ 已实现（T2）：远端离线持久会话索引，按主题定向候选 |
 
 ## 五、必改配置
 
@@ -142,7 +143,7 @@ ulimit -n 120000
 
 - **9 万“在线连接”**：3 节点 × 3 万，调优后可以支撑。
 - **9 万“设备低频上报”**：可以支撑。
-- **9 万设备每秒一条（9 万 msg/s）**：C1 已落地，集群不再全量广播，瓶颈转移到 C4（编码 offload）与单节点事件循环处理能力；需按阶段 4 压测确认实际拐点。
+- **9 万设备每秒一条（9 万 msg/s）**：C1 已落地，集群不再全量广播；T2 落地后离线缓冲也不再扫描全部远端快照，瓶颈转移到 C4（编码 offload）与单节点事件循环处理能力；需按阶段 4 压测确认实际拐点。
 - 当前本地三容器集群仅用于功能验证，不代表 9 万容量。
 
 ## 十、C1/C2/C3 调优完成记录（2026-11-14）
@@ -227,5 +228,29 @@ ulimit -n 120000
 - `mvn test`：41/41 通过（新增 2 个统计用例，覆盖本地/远端聚合与缓存窗口命中）。
 - 效果：概览接口的遍历开销从“每次轮询 × 全部会话/订阅复制”降为“每个缓存窗口一次遍历 + O(1) 计数”，控制台高频轮询对投递热路径的影响基本消除。
 - 权衡：概览数据最多滞后一个缓存窗口（默认 1 秒），不影响控制台展示语义；如需实时值可将 `overview-cache-millis` 设为 0。
+
+## 十一、T2 离线缓冲索引完成记录（2026-11-20）
+
+### 11.1 实现内容
+
+| 项目 | 实现要点 | 涉及文件 |
+|------|----------|----------|
+| 离线会话索引 | 新增 `remoteOfflineFilterClients`（过滤器 → 客户端）、`remoteOfflineLiteralFilters`（首层字面量 → 过滤器）、`remoteOfflineWildcardFilters`（首层通配）、`remoteOfflineClientFilters`（客户端 → 过滤器差集）；仅登记 `persistsAfterDisconnect() && !isOnline()` 且属主节点有效的远端快照 | `core/MqttSessionRegistry.java` |
+| 投递路径 | `bufferForRemoteSessions` 改为 `matchedRemoteOfflineFilters(topic)` → 候选客户端 → 校验快照状态与订阅；不再遍历 `remoteSnapshots` | 同上 |
+| 索引同步 | `indexRemoteSnapshot` / `removeRemoteSnapshotIndex` 在同一 `routingIndexLock` 内增量维护离线索引，与定向转发索引独立；`$` 系统主题不被首层 `+`/`#` 命中 | 同上 |
+| 缓冲上限 | `pendingOffline` 改为 `OfflineBuffer`，O(1) 维护条数，超限丢弃最旧消息；新增 `pendingOfflineCount(clientId)` / `pendingOfflineMessages(clientId)` | 同上 |
+
+### 11.2 验证结果
+
+- `mvn test`：**73/73 通过**（新增 `MqttSessionRegistryOfflineIndexTest` 7 个用例）。
+- 扫描量断言：1 万个不同首层字面量的远端离线快照下，一条发布只读取 1 个快照的订阅表（修复前为 10001 次）。
+- 覆盖：通配/多过滤器去重、在线→离线索引迁移、`$` 主题隔离、会话移除/迁入清理、容量裁剪、非持久会话不登记。
+
+### 11.3 效果与权衡
+
+- 单条发布的路由工作量由 O(远端快照总数) 降为 O(命中过滤器数 + 命中离线会话数)，9 万规模下理论从约 5 亿次匹配/秒降到与命中订阅数同阶。
+- 索引按 `routingIndexLock` 串行增量维护，未新增锁层级，锁顺序仍为 `registrationLock → routingIndexLock → sessionLock → sendLock`。
+- 快照尚未同步到本节点时仍然无法缓冲（既有最终一致权衡），由 T3 的快照携带离线队列 + T4 墓碑同步补齐。
+
 
 

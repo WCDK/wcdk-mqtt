@@ -35,7 +35,7 @@ public class MqttSessionRegistry {
     /** 已删除远端快照的版本墓碑，避免陈旧的全量同步把会话重新写回 */
     private final Map<String, RemovedSnapshot> removedSnapshots = new ConcurrentHashMap<>();
     /** 已知但尚未接入本节点的持久会话离线缓冲 */
-    private final Map<String, Queue<MqttBrokerMessage>> pendingOffline = new ConcurrentHashMap<>();
+    private final Map<String, OfflineBuffer> pendingOffline = new ConcurrentHashMap<>();
 
     /** 路由索引：过滤器首层字面量 → 该首层下的过滤器集合 */
     private final Map<String, Set<String>> literalFilterIndex = new ConcurrentHashMap<>();
@@ -63,6 +63,18 @@ public class MqttSessionRegistry {
     /** 客户端ID → 远端订阅索引条目，用于快照变更时做增量差集 */
     private final Map<String, RemoteSubscription> remoteClientSubscriptions = new ConcurrentHashMap<>();
 
+    /**
+     * 远端离线持久会话索引：主题过滤器 → 客户端ID 集合。
+     * 离线缓冲只遍历命中主题的过滤器，不再扫描全部 {@code remoteSnapshots}。
+     */
+    private final Map<String, Set<String>> remoteOfflineFilterClients = new ConcurrentHashMap<>();
+    /** 远端离线过滤器首层字面量索引：首层 → 过滤器集合 */
+    private final Map<String, Set<String>> remoteOfflineLiteralFilters = new ConcurrentHashMap<>();
+    /** 远端离线过滤器首层为 + 或 # 的通配过滤器集合 */
+    private final Set<String> remoteOfflineWildcardFilters = ConcurrentHashMap.newKeySet();
+    /** 客户端ID → 已登记的离线过滤器集合，用于快照变更时做增量差集 */
+    private final Map<String, Set<String>> remoteOfflineClientFilters = new ConcurrentHashMap<>();
+
     /** 概览统计缓存锁与结果，避免控制台高频轮询反复遍历全部会话与订阅。 */
     private final Object statisticsLock = new Object();
     private volatile Statistics statisticsCache;
@@ -74,6 +86,45 @@ public class MqttSessionRegistry {
 
     /** 远端会话删除墓碑：版本号与记录时间，超过保留期后清理。 */
     private record RemovedSnapshot(long version, long removedAt) {
+    }
+
+    /**
+     * 有界离线缓冲：O(1) 维护条数，超限时丢弃最旧消息。
+     * 写路径来自发布线程、读路径来自客户端接入线程，因此用对象锁保证计数与队列一致。
+     */
+    private static final class OfflineBuffer {
+
+        private final Queue<MqttBrokerMessage> queue = new ConcurrentLinkedQueue<>();
+        private int size;
+
+        /** 追加消息，超过上限时丢弃最旧的一条，保持原有离线语义。 */
+        synchronized void add(MqttBrokerMessage message, int maxCapacity) {
+            if (message == null) {
+                return;
+            }
+            queue.add(message);
+            size++;
+            int capacity = Math.max(1, maxCapacity);
+            while (size > capacity && queue.poll() != null) {
+                size--;
+            }
+        }
+
+        synchronized MqttBrokerMessage poll() {
+            MqttBrokerMessage message = queue.poll();
+            if (message != null) {
+                size--;
+            }
+            return message;
+        }
+
+        synchronized int size() {
+            return size;
+        }
+
+        synchronized List<MqttBrokerMessage> snapshot() {
+            return new ArrayList<>(queue);
+        }
     }
 
     /** 会话删除墓碑保留时长，默认 7 天，可由集群配置覆盖 */
@@ -186,7 +237,7 @@ public class MqttSessionRegistry {
     }
 
     private void drainPendingOffline(MqttSession session) {
-        Queue<MqttBrokerMessage> buffered = pendingOffline.remove(session.clientId());
+        OfflineBuffer buffered = pendingOffline.remove(session.clientId());
         if (buffered == null) {
             return;
         }
@@ -198,7 +249,7 @@ public class MqttSessionRegistry {
             }
             session.enqueueOffline(message, session.maxOfflineCapacity());
         }
-        log.debug("已冲刷离线缓冲消息，客户端ID：{}，缓冲数量：{}", session.clientId(), buffered.size());
+        log.debug("已冲刷离线缓冲消息，客户端ID：{}", session.clientId());
     }
 
     /***
@@ -381,13 +432,16 @@ public class MqttSessionRegistry {
             if (previous != null) {
                 removeRemoteFilters(previous);
             }
-            if (nodeId == null || nodeId.isBlank() || filters.isEmpty()) {
-                return;
+            boolean indexed = nodeId != null && !nodeId.isBlank() && !filters.isEmpty();
+            if (indexed) {
+                remoteClientSubscriptions.put(clientId, new RemoteSubscription(nodeId, filters));
+                for (String filter : filters) {
+                    addRemoteFilter(nodeId, filter);
+                }
             }
-            remoteClientSubscriptions.put(clientId, new RemoteSubscription(nodeId, filters));
-            for (String filter : filters) {
-                addRemoteFilter(nodeId, filter);
-            }
+            // 离线持久会话索引与定向转发索引独立维护，仅登记离线且断开后仍保留的会话
+            boolean offlinePersistent = snapshot.persistsAfterDisconnect() && !snapshot.isOnline();
+            updateRemoteOfflineIndex(clientId, offlinePersistent ? filters : Set.of());
         }
     }
 
@@ -404,6 +458,68 @@ public class MqttSessionRegistry {
             RemoteSubscription previous = remoteClientSubscriptions.remove(clientId);
             if (previous != null) {
                 removeRemoteFilters(previous);
+            }
+            updateRemoteOfflineIndex(clientId, Set.of());
+        }
+    }
+
+    /***
+    * 增量更新远端离线持久会话索引，调用方必须持有 routingIndexLock。
+    * @author wcdk
+    * @param clientId 客户端 ID
+    * @param filters 新的离线过滤器集合，空集合表示从索引移除
+    ***/
+    private void updateRemoteOfflineIndex(String clientId, Set<String> filters) {
+        Set<String> previous = remoteOfflineClientFilters.get(clientId);
+        if (previous != null) {
+            for (String filter : previous) {
+                if (!filters.contains(filter)) {
+                    removeRemoteOfflineFilter(clientId, filter);
+                }
+            }
+        }
+        if (filters.isEmpty()) {
+            remoteOfflineClientFilters.remove(clientId);
+            return;
+        }
+        Set<String> current = new HashSet<>(filters);
+        for (String filter : current) {
+            if (previous == null || !previous.contains(filter)) {
+                addRemoteOfflineFilter(clientId, filter);
+            }
+        }
+        remoteOfflineClientFilters.put(clientId, current);
+    }
+
+    private void addRemoteOfflineFilter(String clientId, String filter) {
+        remoteOfflineFilterClients.computeIfAbsent(filter, key -> ConcurrentHashMap.newKeySet()).add(clientId);
+        String firstLevel = MqttTopicMatcher.firstLevel(filter);
+        if ("+".equals(firstLevel) || "#".equals(firstLevel)) {
+            remoteOfflineWildcardFilters.add(filter);
+        } else {
+            remoteOfflineLiteralFilters.computeIfAbsent(firstLevel, key -> ConcurrentHashMap.newKeySet()).add(filter);
+        }
+    }
+
+    private void removeRemoteOfflineFilter(String clientId, String filter) {
+        Set<String> clients = remoteOfflineFilterClients.get(filter);
+        if (clients == null) {
+            return;
+        }
+        clients.remove(clientId);
+        if (!clients.isEmpty() || !remoteOfflineFilterClients.remove(filter, clients)) {
+            return;
+        }
+        String firstLevel = MqttTopicMatcher.firstLevel(filter);
+        if ("+".equals(firstLevel) || "#".equals(firstLevel)) {
+            remoteOfflineWildcardFilters.remove(filter);
+            return;
+        }
+        Set<String> filters = remoteOfflineLiteralFilters.get(firstLevel);
+        if (filters != null) {
+            filters.remove(filter);
+            if (filters.isEmpty()) {
+                remoteOfflineLiteralFilters.remove(firstLevel, filters);
             }
         }
     }
@@ -598,26 +714,56 @@ public class MqttSessionRegistry {
     }
 
     private void bufferForRemoteSessions(MqttBrokerMessage message) {
-        for (Map.Entry<String, MqttSession.SessionSnapshot> entry : remoteSnapshots.entrySet()) {
-            MqttSession.SessionSnapshot snapshot = entry.getValue();
+        // 先按主题过滤出命中的离线持久会话，避免遍历全部远端快照
+        Set<String> candidateFilters = matchedRemoteOfflineFilters(message.topic());
+        if (candidateFilters.isEmpty()) {
+            return;
+        }
+        Set<String> candidateClients = new LinkedHashSet<>();
+        for (String filter : candidateFilters) {
+            Set<String> clients = remoteOfflineFilterClients.get(filter);
+            if (clients != null && !clients.isEmpty()) {
+                candidateClients.addAll(clients);
+            }
+        }
+        if (candidateClients.isEmpty()) {
+            return;
+        }
+        int maxCapacity = Math.max(1, properties.getBroker().getMaxOfflineMessages());
+        for (String clientId : candidateClients) {
+            MqttSession.SessionSnapshot snapshot = remoteSnapshots.get(clientId);
             if (snapshot == null || !snapshot.persistsAfterDisconnect() || snapshot.isOnline()) {
                 continue;
             }
-            if (localSessions.containsKey(entry.getKey())) {
+            if (localSessions.containsKey(clientId)) {
                 continue;
             }
+            // 索引可能因快照更新存在短暂残留，以快照实际订阅复核
             if (!matchesAnySubscription(snapshot.getSubscriptions(), message.topic())) {
                 continue;
             }
-            Queue<MqttBrokerMessage> queue = pendingOffline.computeIfAbsent(entry.getKey(),
-                    key -> new ConcurrentLinkedQueue<>());
-            queue.add(message);
-            int maxCapacity = Math.max(1, properties.getBroker().getMaxOfflineMessages());
-            int overflow = queue.size() - maxCapacity;
-            for (int i = 0; i < overflow; i++) {
-                queue.poll();
-            }
+            pendingOffline.computeIfAbsent(clientId, key -> new OfflineBuffer()).add(message, maxCapacity);
         }
+    }
+
+    /***
+    * 按离线持久会话索引收集主题命中的过滤器，只做字面量首层哈希 + 少量通配候选的完整匹配。
+    * @author wcdk
+    * @param topic 主题名称
+    * @return 完整匹配通过的离线过滤器集合
+    ***/
+    private Set<String> matchedRemoteOfflineFilters(String topic) {
+        Set<String> candidates = new LinkedHashSet<>();
+        Set<String> literal = remoteOfflineLiteralFilters.get(MqttTopicMatcher.firstLevel(topic));
+        if (literal != null) {
+            candidates.addAll(literal);
+        }
+        // $ 开头的系统主题不能被首层通配（+ / #）过滤器命中
+        if (topic.charAt(0) != '$' && !remoteOfflineWildcardFilters.isEmpty()) {
+            candidates.addAll(remoteOfflineWildcardFilters);
+        }
+        candidates.removeIf(filter -> !MqttTopicMatcher.matches(filter, topic));
+        return candidates;
     }
 
     private boolean matchesAnySubscription(Map<String, Integer> subscriptions, String topic) {
@@ -972,6 +1118,28 @@ public class MqttSessionRegistry {
 
     public int pendingOfflineCount() {
         return pendingOffline.size();
+    }
+
+    /***
+    * 返回指定客户端已缓冲的离线消息条数。
+    * @author wcdk
+    * @param clientId 客户端 ID
+    * @return 缓冲条数，未缓冲返回 0
+    ***/
+    public int pendingOfflineCount(String clientId) {
+        OfflineBuffer buffer = clientId == null ? null : pendingOffline.get(clientId);
+        return buffer == null ? 0 : buffer.size();
+    }
+
+    /***
+    * 返回指定客户端离线缓冲的只读快照，供测试与排查使用。
+    * @author wcdk
+    * @param clientId 客户端 ID
+    * @return 按入队顺序排列的消息副本
+    ***/
+    List<MqttBrokerMessage> pendingOfflineMessages(String clientId) {
+        OfflineBuffer buffer = clientId == null ? null : pendingOffline.get(clientId);
+        return buffer == null ? List.of() : buffer.snapshot();
     }
 
     /***
