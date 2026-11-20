@@ -515,6 +515,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             case PUBLISH -> handleClusterPublish(payload);
             case SESSION_UPSERT -> handleSessionUpsert(peer, payload);
             case SESSION_BATCH -> handleSessionBatch(payload);
+            case SESSION_TOMBSTONE_BATCH -> handleSessionTombstoneBatch(payload);
             case SESSION_CLAIM -> handleSessionClaim(payload);
             case SESSION_REMOVE -> handleSessionRemove(payload);
             case KICK -> handleKick(payload);
@@ -715,8 +716,24 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         if (!batch.isEmpty()) {
             peer.send(ClusterEventType.SESSION_BATCH, Map.of("snapshots", batch));
         }
-        log.debug("已向节点 {} 同步状态，保留消息：{}（{}批），本地会话：{}",
-                peer.remoteNodeId(), retained.size(), retainedBatches, sessionCount);
+        // 会话删除墓碑在快照之后下发：接收方先接收现存会话，再清理离线期间被删除的陈旧快照
+        List<MqttSessionRegistry.SessionTombstone> tombstones = registry.removedSnapshotEntries();
+        int tombstoneBatches = 0;
+        for (int from = 0; from < tombstones.size(); from += STATE_SYNC_BATCH_SIZE) {
+            int to = Math.min(from + STATE_SYNC_BATCH_SIZE, tombstones.size());
+            List<Map<String, Object>> items = new ArrayList<>(to - from);
+            for (MqttSessionRegistry.SessionTombstone tombstone : tombstones.subList(from, to)) {
+                items.add(Map.of("clientId", tombstone.clientId(), "version", tombstone.version()));
+            }
+            if (!peer.send(ClusterEventType.SESSION_TOMBSTONE_BATCH, Map.of("tombstones", items))) {
+                log.debug("会话墓碑同步中止，远端节点：{}", peer.remoteNodeId());
+                return;
+            }
+            tombstoneBatches++;
+        }
+        log.debug("已向节点 {} 同步状态，保留消息：{}（{}批），本地会话：{}，删除墓碑：{}（{}批）",
+                peer.remoteNodeId(), retained.size(), retainedBatches, sessionCount,
+                tombstones.size(), tombstoneBatches);
     }
 
     /***
@@ -879,6 +896,30 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             } catch (RuntimeException ex) {
                 log.warn("批量会话快照解析失败，异常信息：{}", ex.getMessage());
             }
+        }
+    }
+
+    /***
+    * 处理全量同步携带的会话删除墓碑：按版本清除远端快照与离线缓冲，
+    * 避免节点离线期间被删除的会话在重连后复活。
+    * @author wcdk
+    * @param payload 事件负载
+    ***/
+    private void handleSessionTombstoneBatch(Map<String, Object> payload) {
+        Object value = payload.get("tombstones");
+        if (!(value instanceof List<?> items)) {
+            return;
+        }
+        for (Object item : items) {
+            if (!(item instanceof Map<?, ?> map)) {
+                continue;
+            }
+            Object clientIdValue = map.get("clientId");
+            if (clientIdValue == null || clientIdValue.toString().isBlank()) {
+                continue;
+            }
+            Long version = parseVersion(map.get("version"));
+            registry.removeRemoteSnapshot(clientIdValue.toString(), version == null ? 0L : version, null);
         }
     }
 

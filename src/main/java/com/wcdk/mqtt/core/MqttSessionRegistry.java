@@ -319,6 +319,10 @@ public class MqttSessionRegistry {
                 }
                 localSessions.remove(session.clientId(), session);
                 pendingOffline.remove(session.clientId());
+                // 过期持久会话删除后留下墓碑，供离线节点重连时清理陈旧快照
+                if (session.persistsAfterDisconnect()) {
+                    recordSessionTombstone(session.clientId(), session.stateVersion());
+                }
                 removeRemoteSnapshot(session.clientId());
                 session.detach();
                 notifySessionRemoved(session);
@@ -870,6 +874,42 @@ public class MqttSessionRegistry {
         return List.copyOf(localSessions.values());
     }
 
+    /***
+    * 记录本地会话删除墓碑，供节点重连后的全量同步下发，避免离线节点保留陈旧快照。
+    * 仅对断开后仍会保留的持久会话记录，避免短连接产生大量无意义墓碑。
+    * @author wcdk
+    * @param clientId 客户端 ID
+    * @param version 删除时的会话版本
+    ***/
+    public void recordSessionTombstone(String clientId, long version) {
+        if (clientId == null || clientId.isBlank() || version <= 0) {
+            return;
+        }
+        removedSnapshots.merge(clientId, new RemovedSnapshot(version, System.currentTimeMillis()),
+                (left, right) -> right.version() >= left.version() ? right : left);
+    }
+
+    /***
+    * 返回当前全部会话删除墓碑，用于全量同步。
+    * @author wcdk
+    * @return 墓碑条目列表
+    ***/
+    public List<SessionTombstone> removedSnapshotEntries() {
+        List<SessionTombstone> result = new ArrayList<>(removedSnapshots.size());
+        removedSnapshots.forEach((clientId, removed) ->
+                result.add(new SessionTombstone(clientId, removed.version())));
+        return result;
+    }
+
+    /***
+    * 会话删除墓碑条目，供集群全量同步传输。
+    * @author wcdk
+    * @param clientId 客户端 ID
+    * @param version 删除版本
+    ***/
+    public record SessionTombstone(String clientId, long version) {
+    }
+
     public MqttSession findByClientId(String clientId) {
         return clientId == null ? null : localSessions.get(clientId);
     }
@@ -1080,6 +1120,9 @@ public class MqttSessionRegistry {
                 return false;
             }
             session.detach();
+            if (session.persistsAfterDisconnect()) {
+                recordSessionTombstone(id, session.stateVersion());
+            }
             pendingOffline.remove(id);
             notifySessionRemoved(session);
             return true;

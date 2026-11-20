@@ -18,6 +18,8 @@ public enum ClusterEventType {
     SESSION_UPSERT,
     /** 会话状态批量同步，新节点加入时按批下发全量快照 */
     SESSION_BATCH,
+    /** 会话删除墓碑批量同步，节点重连时清理离线期间的陈旧快照 */
+    SESSION_TOMBSTONE_BATCH,
     /** 会话归属声明，通知其他节点同一客户端已接入本节点 */
     SESSION_CLAIM,
     /** 清理会话通知（清理会话销毁时触发） */
