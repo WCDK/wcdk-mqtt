@@ -162,7 +162,20 @@ services:
 - 控制台账号：`WCDK_MQTT_SECURITY_CONSOLE_USERNAME` / `WCDK_MQTT_SECURITY_CONSOLE_PASSWORD`，默认 `admin/admin`，生产环境务必修改。
 - MQTT 认证：`WCDK_MQTT_SECURITY_USERNAME` / `WCDK_MQTT_SECURITY_PASSWORD`，并可用 `WCDK_MQTT_SECURITY_ANONYMOUS=false` 禁止匿名接入。
 - 访问控制：通过 `wcdk.mqtt.acl.*` 配置主题级读写规则。
-- **纯内存存储**：重启后会话、保留消息、离线队列全部重置，无数据卷需要挂载；如需保留状态请在应用层做快照。
+- **本地状态日志**：QoS>0 消息在确认前写盘，会话、保留消息与删除墓碑同步落盘，重启时回放恢复离线队列。默认目录为容器内 `./data/wcdk-mqtt`，务必挂载数据卷：
+
+```yaml
+    volumes:
+      - mqtt-data:/data/wcdk-mqtt
+volumes:
+  mqtt-data:
+```
+
+  组提交窗口默认 2 ms，日志超过 64 MiB 后写全量快照并清空。完整配置项见 `application.yml` 的 `wcdk.mqtt.persistence`。
+
+- **生产 profile**：`application-prod.yml` 配套启动自检。启用 `--spring.profiles.active=prod` 后，匿名接入、空凭据、默认控制台账号、ACL 关闭或默认放行、集群未认证都会直接拒绝启动；MQTT 与集群未启用 TLS 时给出中文告警。
+- **接入端 TLS**：设置 `WCDK_MQTT_BROKER_TLS_ENABLED=true` 并挂载证书与私钥，Broker 在原有明文端口之外额外监听 `WCDK_MQTT_BROKER_TLS_PORT`（默认 8883）。明文端口保持兼容，生产环境建议由网络策略限制访问。
+- **共享订阅**：支持 MQTT 5 的 `$share/{group}/{filter}`；组内成员由各节点对等维护，发布时按消息 ID 做确定性选择，只有被选中的成员收到消息。共享订阅不补发保留消息、不缓存离线消息。
 
 ## 七、高密度部署参考（10 万+ 连接）
 
@@ -172,3 +185,17 @@ services:
 - **连接上限**：宿主机 `nofile` 与容器 `ulimits.nofile` 均需 ≥ 1,048,576；Docker bridge 模式下同步调大 `nf_conntrack_max`，超过 5 万连接建议改用 `network_mode: host`。
 - **业务参数**：高密度场景将 `max-outbound-buffer` 收紧到 64–128、`max-inflight-messages` 收紧到 32–64、`max-offline-messages` 收紧到 20–50。
 - **集群模式**：每节点建议 5 万连接（3 节点合计 15 万），超过后全量同步与 JSON+Base64 编码开销会明显上升。
+
+## 八、压测验收
+
+在目标硬件上按「纯连接 / 低频遥测 / 高频 / 三节点集群」矩阵运行 `scripts/load-test.ps1`，记录 P99 发布与 ACK 延迟、CPU、堆、GC 暂停、丢弃消息数与故障切换时间：
+
+```powershell
+# 单节点 1 万连接，每客户端每 5 秒发一条 256 B QoS1 消息
+./scripts/load-test.ps1 -Host 127.0.0.1 -Port 1883 -Clients 10000 -Count 20 -Interval 5000 -Qos 1 -Size 256
+
+# 三节点集群：分别指向三个接入地址，核对跨节点投递与重连恢复
+./scripts/load-test.ps1 -Host 127.0.0.1 -Port 1883 -Clients 5000 -Count 100 -Interval 1000 -Qos 1
+```
+
+脚本基于 `emqtt/emqtt-bench` 容器，无需在本机安装 Erlang。验收门槛建议：P99 发布延迟 < 200 ms、堆稳定无持续增长、故障切换 < 5 s、按 `messageId` 对账无静默丢失。未实测的数字在容量文档中统一标注为「估算」。
