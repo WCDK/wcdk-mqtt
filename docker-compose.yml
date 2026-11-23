@@ -16,6 +16,9 @@ services:
     ports:
       - "38082:38082"   # HTTP 管理接口与网页控制台
       - "1883:1883"     # MQTT 接入
+      # - "8883:8883"   # 接入端 TLS，需同时配置证书与私钥
+    volumes:
+      - mqtt-data:/app/data/wcdk-mqtt
     environment:
       TZ: Asia/Shanghai
       # 控制台与 MQTT 认证账号（生产环境务必修改）
@@ -44,6 +47,8 @@ services:
       - "38082:38082"
       - "1883:1883"
       - "28883:28883"
+    volumes:
+      - mqtt-node1-data:/app/data/wcdk-mqtt
     environment:
       TZ: Asia/Shanghai
       WCDK_MQTT_SECURITY_CONSOLE_USERNAME: admin
@@ -73,6 +78,8 @@ services:
       - "38083:38082"
       - "1884:1883"
       - "28884:28883"
+    volumes:
+      - mqtt-node2-data:/app/data/wcdk-mqtt
     environment:
       TZ: Asia/Shanghai
       WCDK_MQTT_SECURITY_CONSOLE_USERNAME: admin
@@ -99,6 +106,8 @@ services:
       - "38084:38082"
       - "1885:1883"
       - "28885:28883"
+    volumes:
+      - mqtt-node3-data:/app/data/wcdk-mqtt
     environment:
       TZ: Asia/Shanghai
       WCDK_MQTT_SECURITY_CONSOLE_USERNAME: admin
@@ -114,3 +123,10 @@ services:
       WCDK_MQTT_CLUSTER_PASSWORD: change-me-cluster-secret
       WCDK_MQTT_CLUSTER_EXPECTED_NODES: "3"
       WCDK_MQTT_CLUSTER_QUORUM_ENABLED: "true"
+
+# 本地状态日志数据卷：容器重建后仍可回放已确认消息与会话状态
+volumes:
+  mqtt-data:
+  mqtt-node1-data:
+  mqtt-node2-data:
+  mqtt-node3-data:
