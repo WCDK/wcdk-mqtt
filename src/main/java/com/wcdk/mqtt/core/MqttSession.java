@@ -67,7 +67,7 @@ public class MqttSession {
     private static final AtomicLong VERSION_SEED = new AtomicLong(System.currentTimeMillis());
 
     /** 入站 QoS 1 已处理包 ID，用于重复报文判断；有界 LRU 避免整体清空导致重复发布 */
-    private final Map<Integer, Boolean> inboundQos1 = new LinkedHashMap<>(128, 0.75f, false) {
+    private final Map<Integer, Boolean> inboundQos1 = new LinkedHashMap<>(16, 0.75f, false) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<Integer, Boolean> eldest) {
             return size() > INBOUND_QOS1_CACHE_LIMIT;
@@ -79,6 +79,8 @@ public class MqttSession {
     private final AtomicInteger offlineQueueDepth = new AtomicInteger();
     /** 离线队列最大容量 */
     private volatile int maxOfflineCapacity = 1000;
+    /** QoS&gt;0 出站待确认消息上限，超出判定为慢消费者并断开连接 */
+    private volatile int maxInflightCapacity = 128;
     /** 包 ID 发生器 */
     private final AtomicInteger packetIdSequence = new AtomicInteger();
     /** 会话状态版本，集群对账时用于丢弃迟到的旧快照；以时间种子初始化以兼容节点重启 */
@@ -365,7 +367,7 @@ public class MqttSession {
     * @param message 消息
     * @param qos 投递 QoS
     * @param retained 是否为保留消息
-    * @return QoS 0 返回 0；入队返回 -1；否则返回分配的包 ID
+    * @return QoS 0 返回 0；写入离线队列或超过在途上限返回 -1；否则返回分配的包 ID
     ***/
     public synchronized int sendPublish(MqttBrokerMessage message, int qos, boolean retained) {
         if (qos <= 0) {
@@ -377,6 +379,14 @@ public class MqttSession {
             if (persistsAfterDisconnect()) {
                 enqueueOffline(message, maxOfflineCapacity);
             }
+            return -1;
+        }
+        // 在途消息无界增长会让不确认的客户端拖垮堆内存，超过上限按慢消费者断开
+        int inflightLimit = maxInflightCapacity;
+        if (outboundPending.size() >= inflightLimit) {
+            log.warn("会话在途消息超过上限，判定为慢消费者并断开，客户端ID：{}，在途条数：{}，上限：{}",
+                    clientId, outboundPending.size(), inflightLimit);
+            closeConnection();
             return -1;
         }
         int packetId = nextPacketId();
@@ -464,7 +474,8 @@ public class MqttSession {
             return;
         }
         MqttBrokerMessage queued;
-        while ((queued = pollOffline()) != null) {
+        // 连接在冲刷过程中断开时立即停止，避免把已取出的消息重新入队后形成死循环
+        while (isActive() && (queued = pollOffline()) != null) {
             int subscriptionQos = maxSubscriptionQos(queued.topic());
             if (subscriptionQos < 0) {
                 continue;
@@ -500,6 +511,19 @@ public class MqttSession {
 
     public void setMaxOfflineCapacity(int maxOfflineCapacity) {
         this.maxOfflineCapacity = Math.max(1, maxOfflineCapacity);
+    }
+
+    public int maxInflightCapacity() {
+        return maxInflightCapacity;
+    }
+
+    /***
+    * 设置在途消息上限，至少保留 1 条，避免配置为 0 时完全无法投递。
+    * @author wcdk
+    * @param maxInflightCapacity 在途消息上限
+    ***/
+    public void setMaxInflightCapacity(int maxInflightCapacity) {
+        this.maxInflightCapacity = Math.max(1, maxInflightCapacity);
     }
 
     public synchronized List<MqttBrokerMessage> drainOfflineSnapshot() {
@@ -666,30 +690,36 @@ public class MqttSession {
     * @param timeoutMillis 单次确认超时毫秒
     * @param maxAttempts 最大重投次数
     ***/
-    public synchronized void retransmitExpired(long timeoutMillis, int maxAttempts) {
-        if (!isActive()) {
+    public void retransmitExpired(long timeoutMillis, int maxAttempts) {
+        // 无在途消息的会话占绝大多数，先做无锁快速返回，避免巡检线程与投递线程争抢会话锁
+        if (outboundPending.isEmpty() || !isActive()) {
             return;
         }
-        long now = System.currentTimeMillis();
-        long baseTimeout = Math.max(1000L, timeoutMillis);
-        int limit = Math.max(1, maxAttempts);
-        for (PendingOutbound pending : new ArrayList<>(outboundPending.values())) {
-            long deadline = baseTimeout * (pending.attempts() + 1L);
-            if (now - pending.createdAt() <= deadline) {
-                continue;
+        synchronized (this) {
+            if (outboundPending.isEmpty() || !isActive()) {
+                return;
             }
-            if (pending.attempts() >= limit) {
-                outboundPending.remove(pending.packetId());
-                log.warn("出站消息重投超限已放弃，客户端ID：{}，包ID：{}，主题：{}，重投次数：{}",
-                        clientId, pending.packetId(), pending.message().topic(), pending.attempts());
-                continue;
-            }
-            PendingOutbound updated = pending.withAttempt();
-            outboundPending.put(updated.packetId(), updated);
-            if (STATE_WAITING_PUBCOMP.equals(updated.state())) {
-                writePubRel(updated.packetId());
-            } else {
-                writeToConnection(updated.message(), updated.qos(), updated.retained(), updated.packetId(), true);
+            long now = System.currentTimeMillis();
+            long baseTimeout = Math.max(1000L, timeoutMillis);
+            int limit = Math.max(1, maxAttempts);
+            for (PendingOutbound pending : new ArrayList<>(outboundPending.values())) {
+                long deadline = baseTimeout * (pending.attempts() + 1L);
+                if (now - pending.createdAt() <= deadline) {
+                    continue;
+                }
+                if (pending.attempts() >= limit) {
+                    outboundPending.remove(pending.packetId());
+                    log.warn("出站消息重投超限已放弃，客户端ID：{}，包ID：{}，主题：{}，重投次数：{}",
+                            clientId, pending.packetId(), pending.message().topic(), pending.attempts());
+                    continue;
+                }
+                PendingOutbound updated = pending.withAttempt();
+                outboundPending.put(updated.packetId(), updated);
+                if (STATE_WAITING_PUBCOMP.equals(updated.state())) {
+                    writePubRel(updated.packetId());
+                } else {
+                    writeToConnection(updated.message(), updated.qos(), updated.retained(), updated.packetId(), true);
+                }
             }
         }
     }

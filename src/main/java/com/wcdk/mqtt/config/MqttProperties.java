@@ -72,6 +72,12 @@ public class MqttProperties {
         /** 单连接出站缓冲消息数上限，默认 256，超出判定为慢消费者并断开连接 */
         private int maxOutboundBuffer = 256;
 
+        /**
+         * 单会话 QoS&gt;0 出站待确认消息上限，默认 128。
+         * 长时间不确认的客户端会持续堆积在途消息，超过上限后判定为慢消费者并断开，避免单会话内存无界增长。
+         */
+        private int maxInflightMessages = 128;
+
         /** 最近日志消息容量 */
         private int messageLogCapacity = 500;
     }

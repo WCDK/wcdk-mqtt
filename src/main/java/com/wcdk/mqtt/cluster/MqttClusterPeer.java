@@ -62,6 +62,11 @@ public class MqttClusterPeer {
     /** 是否已关闭 */
     @Getter
     private volatile boolean closed;
+    /**
+     * 发布闸门：连接登记后到积压补发完成前关闭，期间实时发布进入节点级缓冲，
+     * 保证补发消息先于重连后的实时消息写出，避免乱序。
+     */
+    private volatile boolean publishGateClosed;
     /** 关闭标志，保证 close 与 markClosed 并发时只执行一次资源释放 */
     private final java.util.concurrent.atomic.AtomicBoolean closing =
             new java.util.concurrent.atomic.AtomicBoolean();
@@ -99,6 +104,31 @@ public class MqttClusterPeer {
 
     public String advertisedAddress() {
         return advertisedAddress;
+    }
+
+    /***
+    * 关闭发布闸门：握手登记后到补发完成前，实时发布先进入节点缓冲。
+    * @author wcdk
+    ***/
+    void closePublishGate() {
+        this.publishGateClosed = true;
+    }
+
+    /***
+    * 打开发布闸门：积压消息已全部入队，后续实时发布可直接追加到队尾。
+    * @author wcdk
+    ***/
+    void openPublishGate() {
+        this.publishGateClosed = false;
+    }
+
+    /***
+    * 发布闸门是否关闭。
+    * @author wcdk
+    * @return 关闭返回 true
+    ***/
+    boolean isPublishGateClosed() {
+        return publishGateClosed;
     }
 
     public long lastSeenMillis() {
@@ -180,7 +210,23 @@ public class MqttClusterPeer {
         if (closed || type == null || payloadSupplier == null) {
             return false;
         }
-        boolean accepted = outboundQueue.submit(() -> encodeAndEmit(type, payloadSupplier));
+        return submitOrdered(() -> encodeAndEmit(type, payloadSupplier));
+    }
+
+    /***
+    * 提交一个与本连接发送共用 FIFO 的有序任务，用于把握手后的全量同步与积压补发
+    * 纳入同一顺序域，避免二者与实时事件交错导致乱序。
+    * 队列在排空时允许重入提交：任务内部再次调用 {@code send} 时只会追加到队尾，
+    * 因此状态同步内部分批发送不会死锁。
+    * @author wcdk
+    * @param task 待执行任务
+    * @return 入队成功返回 true
+    ***/
+    public boolean submitOrdered(Runnable task) {
+        if (closed || task == null) {
+            return false;
+        }
+        boolean accepted = outboundQueue.submit(task);
         if (!accepted && !closed) {
             log.warn("集群出站队列已满，断开对等连接，远端节点：{}，队列任务数：{}",
                     remoteNodeId, outboundQueue.size());

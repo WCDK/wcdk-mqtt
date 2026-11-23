@@ -237,7 +237,30 @@ class MqttSessionTest {
         assertThat(next.stateVersion()).isGreaterThan(afterRestart.stateVersion());
     }
 
+    /***
+    * 验证在途消息达到上限时判定为慢消费者，断开连接且不再继续堆积。
+    * @author wcdk
+    ***/
+    @Test
+    void sendPublishShouldDisconnectWhenInflightLimitExceeded() {
+        MqttSession session = new MqttSession("inflight-limit", true, null, "node-1");
+        session.setMaxInflightCapacity(2);
+        StubHandle handle = new StubHandle();
+        session.attach(handle);
+
+        MqttBrokerMessage message = new MqttBrokerMessage(null, "it/inflight",
+                "x".getBytes(StandardCharsets.UTF_8), 1, false);
+        assertThat(session.sendPublish(message, 1, false)).isPositive();
+        assertThat(session.sendPublish(message, 1, false)).isPositive();
+        assertThat(session.sendPublish(message, 1, false)).isEqualTo(-1);
+
+        assertThat(session.outboundPendingCount()).isEqualTo(2);
+        assertThat(handle.closed).isTrue();
+    }
+
     private static final class StubHandle implements MqttConnectionHandle {
+
+        private boolean closed;
 
         @Override
         public boolean send(MqttBrokerMessage message, int qos, boolean retained,
@@ -252,12 +275,12 @@ class MqttSessionTest {
 
         @Override
         public boolean isActive() {
-            return true;
+            return !closed;
         }
 
         @Override
         public void close() {
-            // 单元测试无需真实关闭
+            closed = true;
         }
 
         @Override

@@ -17,7 +17,6 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -569,34 +568,31 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             peer.sendHelloAck();
         }
 
-        if (!registerPeer(peer)) {
+        if (!registerPeer(peer, firstRegistration)) {
             return;
-        }
-        // 新会话建立后同步本节点全量状态；快照构造与 Base64 编码放到工作线程，避免阻塞入站队列
-        if (firstRegistration) {
-            submitStateSync(peer);
         }
     }
 
     /***
-    * 异步执行全量状态同步，避免 3 万级会话快照构造占用事件处理线程。
+    * 握手后按连接级 FIFO 依次执行全量状态同步与积压补发：
+    * 二者与实时事件共用同一顺序域，保证「全量同步 → 补发 → 实时事件」不乱序。
+    * 快照构造与 Base64 编码在连接工作线程执行，不阻塞入站事件循环。
     * @author wcdk
     * @param peer 对等连接
+    * @param firstRegistration 是否为本连接首次登记
     ***/
-    private void submitStateSync(MqttClusterPeer peer) {
-        ExecutorService executor = outboundExecutor;
-        if (executor == null) {
-            sendStateSync(peer);
-            return;
-        }
-        try {
-            executor.execute(() -> {
-                if (!peer.isClosed()) {
-                    sendStateSync(peer);
-                }
-            });
-        } catch (RejectedExecutionException ex) {
-            log.warn("集群状态同步任务提交失败，远端节点：{}，异常信息：{}", peer.remoteNodeId(), ex.getMessage());
+    private void submitPostHandshake(MqttClusterPeer peer, boolean firstRegistration) {
+        Runnable task = () -> {
+            if (peer.isClosed()) {
+                return;
+            }
+            if (firstRegistration) {
+                sendStateSync(peer);
+            }
+            flushPendingPublishes(peer);
+        };
+        if (!peer.submitOrdered(task)) {
+            log.warn("集群握手后状态同步任务提交失败，远端节点：{}", peer.remoteNodeId());
         }
     }
 
@@ -604,60 +600,67 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     * 登记对等连接，重复连接按「节点 ID 较小方保留自己拨出的连接」消解。
     * @author wcdk
     * @param peer 待登记连接
+    * @param firstRegistration 是否为本连接首次登记
     * @return 登记成功返回 true（可继续使用该连接）
     ***/
-    private boolean registerPeer(MqttClusterPeer peer) {
+    private boolean registerPeer(MqttClusterPeer peer, boolean firstRegistration) {
         String remoteNodeId = peer.remoteNodeId();
         if (remoteNodeId == null) {
             return false;
         }
-        boolean keepSelfDialed = nodeId.compareTo(remoteNodeId) < 0;
-        // 双向互拨时两个线程可能同时登记，用 compute 原子保证每个节点只保留一条连接
-        MqttClusterPeer[] replacedHolder = new MqttClusterPeer[1];
-        boolean[] acceptedHolder = new boolean[1];
-        peers.compute(remoteNodeId, (id, existing) -> {
-            if (existing != null && existing != peer && !existing.isClosed()) {
-                if (peer.isDialed() != keepSelfDialed) {
-                    // 按节点 ID 字典序保留约定方向的连接，丢弃当前连接
-                    acceptedHolder[0] = false;
-                    return existing;
+        // 与 broadcastPublish 共用 peer 监视器：登记期间到达的实时发布必须排在
+        // 「全量同步 → 补发」有序任务之后入队，避免实时事件抢跑到补发消息之前。
+        synchronized (peer) {
+            // 先关闭发布闸门再登记到 peers：此后实时发布先入缓冲，直到积压补发完成
+            peer.closePublishGate();
+            boolean keepSelfDialed = nodeId.compareTo(remoteNodeId) < 0;
+            // 双向互拨时两个线程可能同时登记，用 compute 原子保证每个节点只保留一条连接
+            MqttClusterPeer[] replacedHolder = new MqttClusterPeer[1];
+            boolean[] acceptedHolder = new boolean[1];
+            peers.compute(remoteNodeId, (id, existing) -> {
+                if (existing != null && existing != peer && !existing.isClosed()) {
+                    if (peer.isDialed() != keepSelfDialed) {
+                        // 按节点 ID 字典序保留约定方向的连接，丢弃当前连接
+                        acceptedHolder[0] = false;
+                        return existing;
+                    }
+                    replacedHolder[0] = existing;
                 }
-                replacedHolder[0] = existing;
+                acceptedHolder[0] = true;
+                return peer;
+            });
+            if (!acceptedHolder[0]) {
+                log.info("发现重复的集群连接，丢弃后建立的一条，节点ID：{}，本方主动拨号：{}",
+                        remoteNodeId, peer.isDialed());
+                peer.close();
+                return false;
             }
-            acceptedHolder[0] = true;
-            return peer;
-        });
-        if (!acceptedHolder[0]) {
-            log.info("发现重复的集群连接，丢弃后建立的一条，节点ID：{}，本方主动拨号：{}",
-                    remoteNodeId, peer.isDialed());
-            peer.close();
-            return false;
-        }
-        MqttClusterPeer replacedPeer = replacedHolder[0];
-        if (replacedPeer != null) {
-            log.info("发现重复的集群连接，替换既有连接，节点ID：{}", remoteNodeId);
-            replacedPeer.close();
-        }
-        boolean replaced = replacedPeer != null;
-        // 节点状态同样原子维护，避免并发登记互相覆盖
-        nodeStates.compute(remoteNodeId, (id, existingState) -> {
-            ClusterNodeState current = existingState == null ? new ClusterNodeState() : existingState;
-            current.setNodeId(id);
-            current.setAddress(peer.advertisedAddress());
-            current.setConnected(true);
-            current.setDialed(peer.isDialed());
-            current.setLastSeenAt(Instant.now());
-            if (current.getConnectedAt() == null || replaced) {
-                current.setConnectedAt(Instant.now());
+            MqttClusterPeer replacedPeer = replacedHolder[0];
+            if (replacedPeer != null) {
+                log.info("发现重复的集群连接，替换既有连接，节点ID：{}", remoteNodeId);
+                replacedPeer.close();
             }
-            return current;
-        });
-        log.info("集群节点已连接，节点ID：{}，地址：{}，本方主动拨号：{}",
-                remoteNodeId, peer.advertisedAddress(), peer.isDialed());
-        refreshQuorumState();
-        // 补发该节点断连期间积压的发布消息
-        flushPendingPublishes(peer);
-        return true;
+            boolean replaced = replacedPeer != null;
+            // 节点状态同样原子维护，避免并发登记互相覆盖
+            nodeStates.compute(remoteNodeId, (id, existingState) -> {
+                ClusterNodeState current = existingState == null ? new ClusterNodeState() : existingState;
+                current.setNodeId(id);
+                current.setAddress(peer.advertisedAddress());
+                current.setConnected(true);
+                current.setDialed(peer.isDialed());
+                current.setLastSeenAt(Instant.now());
+                if (current.getConnectedAt() == null || replaced) {
+                    current.setConnectedAt(Instant.now());
+                }
+                return current;
+            });
+            log.info("集群节点已连接，节点ID：{}，地址：{}，本方主动拨号：{}",
+                    remoteNodeId, peer.advertisedAddress(), peer.isDialed());
+            refreshQuorumState();
+            // 全量同步与积压补发按连接级 FIFO 提交，实时事件不会插到二者之前
+            submitPostHandshake(peer, firstRegistration);
+            return true;
+        }
     }
 
     /***
@@ -1158,9 +1161,17 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             retainedBroadcastCount.incrementAndGet();
             for (Map.Entry<String, MqttClusterPeer> entry : peers.entrySet()) {
                 MqttClusterPeer peer = entry.getValue();
-                if (peer == null || peer.isClosed() || !peer.send(ClusterEventType.PUBLISH, payload)) {
-                    // 节点断开或出站队列已满：暂存到该节点缓冲，重连后补发，避免消息静默丢失
+                if (peer == null) {
                     bufferPendingPublish(entry.getKey(), message);
+                    continue;
+                }
+                // 与 registerPeer 共用监视器；闸门关闭期间先入缓冲，等补发完成后再发送
+                synchronized (peer) {
+                    if (peer.isPublishGateClosed() || peer.isClosed()
+                            || !peer.send(ClusterEventType.PUBLISH, payload)) {
+                        // 节点断开、闸门未开或出站队列已满：暂存到该节点缓冲，重连后补发，避免消息静默丢失
+                        bufferPendingPublish(entry.getKey(), message);
+                    }
                 }
             }
             return;
@@ -1172,9 +1183,17 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         directedBroadcastCount.incrementAndGet();
         for (String targetNodeId : targetNodes) {
             MqttClusterPeer peer = peers.get(targetNodeId);
-            if (peer == null || peer.isClosed() || !peer.send(ClusterEventType.PUBLISH, payload)) {
-                // 节点断开或出站队列已满：暂存到该节点缓冲，重连后补发，避免消息静默丢失
+            if (peer == null) {
                 bufferPendingPublish(targetNodeId, message);
+                continue;
+            }
+            // 与 registerPeer 共用监视器；闸门关闭期间先入缓冲，等补发完成后再发送
+            synchronized (peer) {
+                if (peer.isPublishGateClosed() || peer.isClosed()
+                        || !peer.send(ClusterEventType.PUBLISH, payload)) {
+                    // 节点断开、闸门未开或出站队列已满：暂存到该节点缓冲，重连后补发，避免消息静默丢失
+                    bufferPendingPublish(targetNodeId, message);
+                }
             }
         }
     }
@@ -1232,27 +1251,35 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         if (nodeId == null) {
             return;
         }
-        Deque<MqttBrokerMessage> queue = pendingPeerPublishes.get(nodeId);
-        if (queue == null) {
-            return;
-        }
         int sent = 0;
-        synchronized (queue) {
-            while (!peer.isClosed()) {
-                MqttBrokerMessage message = queue.peekFirst();
-                if (message == null) {
-                    break;
-                }
-                if (!peer.send(ClusterEventType.PUBLISH,
-                        new LazyPayloadSupplier(() -> messagePayload(message)))) {
-                    break;
-                }
-                queue.pollFirst();
-                sent++;
+        // 与 broadcastPublish 共用 peer 监视器：补发入队期间实时发布被挡住，
+        // 全部积压消息入队后才打开闸门，保证「补发 → 实时」的全局顺序
+        synchronized (peer) {
+            if (peer.isClosed()) {
+                return;
             }
-            if (queue.isEmpty()) {
-                pendingPeerPublishes.remove(nodeId, queue);
+            Deque<MqttBrokerMessage> queue = pendingPeerPublishes.get(nodeId);
+            if (queue != null) {
+                synchronized (queue) {
+                    while (!peer.isClosed()) {
+                        MqttBrokerMessage message = queue.peekFirst();
+                        if (message == null) {
+                            break;
+                        }
+                        if (!peer.send(ClusterEventType.PUBLISH,
+                                new LazyPayloadSupplier(() -> messagePayload(message)))) {
+                            break;
+                        }
+                        queue.pollFirst();
+                        sent++;
+                    }
+                    if (queue.isEmpty()) {
+                        pendingPeerPublishes.remove(nodeId, queue);
+                    }
+                }
             }
+            // 补发（含空队列）完成后再放行实时发布，实时消息必然追加在补发之后
+            peer.openPublishGate();
         }
         if (sent > 0) {
             log.info("已补发节点断连期间积压的跨节点消息，节点ID：{}，数量：{}", nodeId, sent);

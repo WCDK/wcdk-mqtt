@@ -235,6 +235,7 @@ public class MqttSessionRegistry {
             removedSnapshots.remove(session.clientId());
             removeRemoteSnapshotIndex(session.clientId());
             session.setMaxOfflineCapacity(properties.getBroker().getMaxOfflineMessages());
+            session.setMaxInflightCapacity(properties.getBroker().getMaxInflightMessages());
             // 消息已知但会话尚未接入时缓冲的离线消息在这里一次性冲刷
             drainPendingOffline(session);
             notifySessionChanged(session);
@@ -688,24 +689,24 @@ public class MqttSessionRegistry {
             if (session == null) {
                 continue;
             }
+            if (!acl.canSubscribe(session.username(), session.clientId(), message.topic())) {
+                continue;
+            }
             int subscriptionQos = -1;
+            // 单次遍历同时完成 QoS 聚合与命中过滤器收集，减少 fanout 热路径的重复索引查找
             for (String filter : matchedFilters) {
                 Integer qos = session.subscriptionQos(filter);
-                if (qos != null && qos > subscriptionQos) {
+                if (qos == null) {
+                    continue;
+                }
+                resultFilters.add(filter);
+                if (qos > subscriptionQos) {
                     subscriptionQos = qos;
                 }
             }
             if (subscriptionQos < 0) {
                 // 索引残留（订阅已在未触发重建的路径上变更），以会话实际订阅为准
                 continue;
-            }
-            if (!acl.canSubscribe(session.username(), session.clientId(), message.topic())) {
-                continue;
-            }
-            for (String filter : matchedFilters) {
-                if (session.subscriptionQos(filter) != null) {
-                    resultFilters.add(filter);
-                }
             }
             int deliveryQos = MqttTopicMatcher.minQos(message.qos(), subscriptionQos);
             session.sendPublish(message, deliveryQos, false);

@@ -41,8 +41,9 @@ public class MqttSessionSweeper {
                         session.clientId(), session.keepAliveSeconds());
                 session.closeConnection();
             }
-            // 出站未确认消息重投，超过最大次数后放弃
-            for (MqttSession session : registry.sessions()) {
+            // 出站未确认消息重投，超过最大次数后放弃；
+            // 直接遍历实时视图，避免每次巡检复制整张会话表造成周期性内存分配
+            for (MqttSession session : registry.localSessions().values()) {
                 session.retransmitExpired(
                         properties.getBroker().getRetransmitTimeoutMillis(),
                         properties.getBroker().getMaxRetransmitAttempts());

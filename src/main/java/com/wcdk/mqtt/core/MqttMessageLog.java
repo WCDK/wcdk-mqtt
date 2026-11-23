@@ -1,15 +1,19 @@
 package com.wcdk.mqtt.core;
 
 import java.time.Instant;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /***
 * 最近日志消息的环形缓冲，供管理接口查询与展示。
+* 写入路径只保存消息引用与时间戳，UTF-8 校验与字符串编码延迟到查询时执行，
+* 避免每条发布都在热路径上做全量负载解码与全局加锁。
 * @author wcdk
 ***/
 public class MqttMessageLog implements MqttPublishListener {
@@ -17,7 +21,10 @@ public class MqttMessageLog implements MqttPublishListener {
     private static final int DEFAULT_CAPACITY = 500;
 
     private final int capacity;
-    private final ArrayDeque<LoggedMessage> messages = new ArrayDeque<>();
+    /** 无锁双端队列：写入只做原子追加，裁剪按最旧消息淘汰 */
+    private final ConcurrentLinkedDeque<StoredMessage> messages = new ConcurrentLinkedDeque<>();
+    /** 队列元素计数，避免 ConcurrentLinkedDeque.size() 的 O(n) 遍历 */
+    private final AtomicInteger size = new AtomicInteger();
 
     public MqttMessageLog() {
         this(DEFAULT_CAPACITY);
@@ -40,6 +47,7 @@ public class MqttMessageLog implements MqttPublishListener {
 
     /***
     * 记录一条已投递的消息及其命中的订阅过滤器。
+    * 仅保存消息引用与元数据，负载在查询时再解码，写路径保持 O(1) 且无全局锁。
     * @author wcdk
     * @param message 消息
     * @param matchedSubscriptions 命中的订阅过滤器
@@ -48,25 +56,17 @@ public class MqttMessageLog implements MqttPublishListener {
         if (message == null) {
             return;
         }
-        byte[] payload = message.payload();
-        boolean binary = payload != null && !isPrintableUtf8(payload);
-        LoggedMessage logged = new LoggedMessage(
-                message.messageId(),
-                message.topic(),
-                binary
-                        ? java.util.Base64.getEncoder().encodeToString(payload)
-                        : new String(payload == null ? new byte[0] : payload,
-                                java.nio.charset.StandardCharsets.UTF_8),
-                binary,
-                message.qos(),
-                message.retained(),
+        messages.addLast(new StoredMessage(message,
                 matchedSubscriptions == null ? List.of() : List.copyOf(matchedSubscriptions),
-                Instant.now());
-        synchronized (messages) {
-            messages.addLast(logged);
-            while (messages.size() > capacity) {
-                messages.removeFirst();
+                System.currentTimeMillis()));
+        int depth = size.incrementAndGet();
+        while (depth > capacity) {
+            if (messages.pollFirst() == null) {
+                // 并发裁剪已移除队首，回收本次计数即可
+                size.decrementAndGet();
+                break;
             }
+            depth = size.decrementAndGet();
         }
     }
 
@@ -109,13 +109,16 @@ public class MqttMessageLog implements MqttPublishListener {
     ***/
     public List<LoggedMessage> query(String topicFilter, Integer qos, Instant from, Instant to, int limit) {
         int resultLimit = Math.max(1, Math.min(limit, capacity));
-        // 仅在锁内复制，过滤与排序在锁外执行，避免控制台查询阻塞消息写入
-        List<LoggedMessage> snapshot;
-        synchronized (messages) {
-            snapshot = new ArrayList<>(messages);
+        // 查询窗口有界（最多 capacity 条），复制与解码在写路径之外执行
+        int estimate = Math.min(capacity + 8, Math.max(1, size.get() + 8));
+        List<LoggedMessage> snapshot = new ArrayList<>(estimate);
+        for (StoredMessage stored : messages) {
+            if (!matches(stored, topicFilter, qos, from, to)) {
+                continue;
+            }
+            snapshot.add(stored.toLoggedMessage());
         }
         return snapshot.stream()
-                .filter(message -> matches(message, topicFilter, qos, from, to))
                 .sorted(Comparator.comparing(LoggedMessage::receivedAt).reversed())
                 .limit(resultLimit)
                 .toList();
@@ -132,11 +135,17 @@ public class MqttMessageLog implements MqttPublishListener {
             return 0;
         }
         Set<String> idSet = new LinkedHashSet<>(ids);
-        synchronized (messages) {
-            int original = messages.size();
-            messages.removeIf(message -> idSet.contains(message.id()));
-            return original - messages.size();
+        int removed = 0;
+        for (Iterator<StoredMessage> iterator = messages.iterator(); iterator.hasNext(); ) {
+            if (idSet.contains(iterator.next().message().messageId())) {
+                iterator.remove();
+                removed++;
+            }
         }
+        if (removed > 0) {
+            size.addAndGet(-removed);
+        }
+        return removed;
     }
 
     /***
@@ -149,11 +158,17 @@ public class MqttMessageLog implements MqttPublishListener {
     * @return 删除条数
     ***/
     public int removeByCondition(String topicFilter, Integer qos, Instant from, Instant to) {
-        synchronized (messages) {
-            int original = messages.size();
-            messages.removeIf(message -> matches(message, topicFilter, qos, from, to));
-            return original - messages.size();
+        int removed = 0;
+        for (Iterator<StoredMessage> iterator = messages.iterator(); iterator.hasNext(); ) {
+            if (matches(iterator.next(), topicFilter, qos, from, to)) {
+                iterator.remove();
+                removed++;
+            }
         }
+        if (removed > 0) {
+            size.addAndGet(-removed);
+        }
+        return removed;
     }
 
     /***
@@ -161,22 +176,20 @@ public class MqttMessageLog implements MqttPublishListener {
     * @author wcdk
     ***/
     public void clear() {
-        synchronized (messages) {
-            messages.clear();
-        }
+        messages.clear();
+        size.set(0);
     }
 
     public int size() {
-        synchronized (messages) {
-            return messages.size();
-        }
+        return Math.max(0, size.get());
     }
 
     public int capacity() {
         return capacity;
     }
 
-    private boolean matches(LoggedMessage message, String topicFilter, Integer qos, Instant from, Instant to) {
+    private boolean matches(StoredMessage stored, String topicFilter, Integer qos, Instant from, Instant to) {
+        MqttBrokerMessage message = stored.message();
         if (topicFilter != null && !topicFilter.isBlank()
                 && !MqttTopicMatcher.matches(topicFilter, message.topic())) {
             return false;
@@ -184,10 +197,45 @@ public class MqttMessageLog implements MqttPublishListener {
         if (qos != null && message.qos() != qos) {
             return false;
         }
-        if (from != null && message.receivedAt().isBefore(from)) {
+        if (from != null && stored.receivedAtMillis() < from.toEpochMilli()) {
             return false;
         }
-        return to == null || !message.receivedAt().isAfter(to);
+        return to == null || stored.receivedAtMillis() <= to.toEpochMilli();
+    }
+
+    /***
+    * 日志条目内部存储：保留原始消息引用，避免写路径复制负载。
+    * @author wcdk
+    * @param message 消息
+    * @param matchedSubscriptions 命中的订阅过滤器
+    * @param receivedAtMillis 接收时间毫秒
+    ***/
+    private record StoredMessage(MqttBrokerMessage message,
+                                 List<String> matchedSubscriptions,
+                                 long receivedAtMillis) {
+
+        /***
+        * 查询时构造对外视图，文本/二进制判定与编码仅在需要展示时执行。
+        * @author wcdk
+        * @return 消息视图
+        ***/
+        private LoggedMessage toLoggedMessage() {
+            byte[] payload = message.payload();
+            boolean binary = payload != null && !isPrintableUtf8(payload);
+            String payloadText = binary
+                    ? java.util.Base64.getEncoder().encodeToString(payload)
+                    : new String(payload == null ? new byte[0] : payload,
+                            java.nio.charset.StandardCharsets.UTF_8);
+            return new LoggedMessage(
+                    message.messageId(),
+                    message.topic(),
+                    payloadText,
+                    binary,
+                    message.qos(),
+                    message.retained(),
+                    matchedSubscriptions,
+                    Instant.ofEpochMilli(receivedAtMillis));
+        }
     }
 
     /***

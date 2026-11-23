@@ -50,6 +50,23 @@ class MqttMessageLogTest {
                 .isEqualTo(Base64.getEncoder().encodeToString(payload));
     }
 
+    /***
+    * 验证超过容量时按最旧消息淘汰，且计数与队列保持一致。
+    * @author wcdk
+    ***/
+    @Test
+    void shouldEvictOldestMessageWhenOverCapacity() {
+        MqttMessageLog log = new MqttMessageLog(3);
+        for (int i = 0; i < 5; i++) {
+            log.append(message("it/evict/" + i, ("v" + i).getBytes(StandardCharsets.UTF_8)), List.of());
+        }
+
+        assertThat(log.size()).isEqualTo(3);
+        assertThat(log.query(null, null, null, null, 10))
+                .extracting(MqttMessageLog.LoggedMessage::topic)
+                .containsExactlyInAnyOrder("it/evict/2", "it/evict/3", "it/evict/4");
+    }
+
     private static MqttBrokerMessage message(String topic, byte[] payload) {
         return new MqttBrokerMessage(null, topic, payload, 1, false);
     }

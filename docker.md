@@ -159,3 +159,12 @@ services:
 - MQTT 认证：`WCDK_MQTT_SECURITY_USERNAME` / `WCDK_MQTT_SECURITY_PASSWORD`，并可用 `WCDK_MQTT_SECURITY_ANONYMOUS=false` 禁止匿名接入。
 - 访问控制：通过 `wcdk.mqtt.acl.*` 配置主题级读写规则。
 - **纯内存存储**：重启后会话、保留消息、离线队列全部重置，无数据卷需要挂载；如需保留状态请在应用层做快照。
+
+## 七、高密度部署参考（10 万+ 连接）
+
+单节点 16C/32G 的容量结论、压测方法与内核参数见仓库根目录 `CAPACITY-ASSESSMENT-16C32G.md`，要点：
+
+- **JDK 参数**：`-Xms18g -Xmx18g -XX:MaxDirectMemorySize=6g -XX:+UseG1GC -XX:ActiveProcessorCount=16 -Dreactor.netty.ioWorkerCount=16`，在 `docker-compose.yml` 的 `JAVA_OPTS` 中按宿主机内存调整后取消注释。
+- **连接上限**：宿主机 `nofile` 与容器 `ulimits.nofile` 均需 ≥ 1,048,576；Docker bridge 模式下同步调大 `nf_conntrack_max`，超过 5 万连接建议改用 `network_mode: host`。
+- **业务参数**：高密度场景将 `max-outbound-buffer` 收紧到 64–128、`max-inflight-messages` 收紧到 32–64、`max-offline-messages` 收紧到 20–50。
+- **集群模式**：每节点建议 5 万连接（3 节点合计 15 万），超过后全量同步与 JSON+Base64 编码开销会明显上升。

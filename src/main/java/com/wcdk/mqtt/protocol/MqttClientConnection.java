@@ -260,6 +260,7 @@ public class MqttClientConnection implements MqttConnectionHandle {
         newSession.setKeepAliveSeconds(variableHeader.keepAliveTimeSeconds());
         newSession.setWillMessage(willMessage);
         newSession.setMaxOfflineCapacity(properties.getBroker().getMaxOfflineMessages());
+        newSession.setMaxInflightCapacity(properties.getBroker().getMaxInflightMessages());
         // 先绑定连接再注册：注册完成时的会话变更通知需要感知在线状态，
         // 集群据此立即向对等节点发送 SESSION_CLAIM 声明归属
         this.session = newSession;

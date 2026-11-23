@@ -23,6 +23,8 @@ services:
       WCDK_MQTT_SECURITY_CONSOLE_PASSWORD: admin
       # 单节点关闭集群
       WCDK_MQTT_CLUSTER_ENABLED: "false"
+      # 16C/32G 高密度部署参考（10 万+ 连接时启用，需按宿主内存调整后取消注释）：
+      # JAVA_OPTS: "-Xms18g -Xmx18g -XX:MaxDirectMemorySize=6g -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+ParallelRefProcEnabled -XX:ActiveProcessorCount=16 -Dio.netty.leakDetection.level=disabled -Dreactor.netty.ioWorkerCount=16"
     healthcheck:
       # 探测 MQTT 接入端口是否监听，java -version 只能证明 JVM 存在无法反映服务状态
       test: ["CMD-SHELL", "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/1883' || exit 1"]

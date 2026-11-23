@@ -39,9 +39,10 @@ import static org.junit.jupiter.api.Assertions.fail;
         "wcdk.mqtt.security.anonymous=true",
         "wcdk.mqtt.cluster.enabled=true",
         "wcdk.mqtt.cluster.node-id=node-a",
+        "wcdk.mqtt.cluster.quorum-enabled=false",
         "wcdk.mqtt.cluster.bind-host=127.0.0.1",
         "wcdk.mqtt.cluster.advertise-host=127.0.0.1",
-        "wcdk.mqtt.cluster.reconnect-delay-millis=1000",
+        "wcdk.mqtt.cluster.reconnect-delay-millis=4000",
         "wcdk.mqtt.cluster.username=cluster-user",
         "wcdk.mqtt.cluster.password=cluster-secret"
 })
@@ -96,11 +97,12 @@ class MqttClusterSessionTombstoneSyncTest {
                         "--wcdk.mqtt.security.anonymous=true",
                         "--wcdk.mqtt.cluster.enabled=true",
                         "--wcdk.mqtt.cluster.node-id=node-b",
+                        "--wcdk.mqtt.cluster.quorum-enabled=false",
                         "--wcdk.mqtt.cluster.bind-host=127.0.0.1",
                         "--wcdk.mqtt.cluster.bind-port=" + CLUSTER_PORT_B,
                         "--wcdk.mqtt.cluster.advertise-host=127.0.0.1",
                         "--wcdk.mqtt.cluster.peers[0]=127.0.0.1:" + CLUSTER_PORT_A,
-                        "--wcdk.mqtt.cluster.reconnect-delay-millis=1000",
+                        "--wcdk.mqtt.cluster.reconnect-delay-millis=4000",
                         "--wcdk.mqtt.cluster.username=cluster-user",
                         "--wcdk.mqtt.cluster.password=cluster-secret"
                 });

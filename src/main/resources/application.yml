@@ -27,6 +27,8 @@ wcdk:
       sweep-interval-seconds: 5
       # 单连接出站缓冲上限，超出判定慢消费者并断开，防止慢消费者放大内存
       max-outbound-buffer: 256
+      # 单会话 QoS>0 出站待确认消息上限，超出判定慢消费者并断开，防止不确认的客户端撑爆堆内存
+      max-inflight-messages: 128
       message-log-capacity: 500
     # 认证与控制台安全配置
     security:
