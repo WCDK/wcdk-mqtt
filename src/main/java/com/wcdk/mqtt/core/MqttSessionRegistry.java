@@ -1131,6 +1131,62 @@ public class MqttSessionRegistry {
     }
 
     /***
+    * 从本地日志恢复一个持久会话，不触发集群广播与监听器，仅重建索引。
+    * @author wcdk
+    * @param snapshot 会话快照
+    ***/
+    public void restoreLocalSession(MqttSession.SessionSnapshot snapshot) {
+        if (snapshot == null || snapshot.getClientId() == null || snapshot.getClientId().isBlank()) {
+            return;
+        }
+        String clientId = snapshot.getClientId();
+        synchronized (registrationLock(clientId)) {
+            MqttSession session = localSessions.get(clientId);
+            boolean existed = session != null;
+            if (!existed) {
+                session = new MqttSession(clientId, snapshot.isCleanSession(),
+                        snapshot.getUsername(), snapshot.getOwnerNodeId());
+            }
+            session.setProtocolLevel(snapshot.getProtocolLevel());
+            session.setSessionExpirySeconds(snapshot.getSessionExpirySeconds());
+            session.setMaxOfflineCapacity(properties.getBroker().getMaxOfflineMessages());
+            session.setMaxInflightCapacity(properties.getBroker().getMaxInflightMessages());
+            // 日志回放时会话没有活动连接，统一按离线处理，等待客户端重连
+            snapshot.setOnline(false);
+            // 同一会话可能有多条快照，按日志顺序逐条覆盖，较新的订阅与版本生效
+            session.restoreSnapshot(snapshot);
+            if (!existed) {
+                localSessions.put(clientId, session);
+            }
+            reindexSession(session);
+        }
+    }
+
+    /***
+   * 本地日志回放会话删除：移除会话并登记墓碑，避免后续迟到快照重新写回。
+    * @author wcdk
+    * @param clientId 客户端 ID
+    * @param version 删除时的会话版本
+    ***/
+    public void restoreSessionRemoval(String clientId, long version) {
+        if (clientId == null || clientId.isBlank()) {
+            return;
+        }
+        String id = clientId.trim();
+        synchronized (registrationLock(id)) {
+            MqttSession session = localSessions.remove(id);
+            if (session != null) {
+                session.detach();
+            }
+            pendingOffline.remove(id);
+            removeFromRoutingIndex(id);
+            if (version > 0) {
+                recordSessionTombstone(id, version);
+            }
+        }
+    }
+
+    /***
     * 释放被其他节点接管的本地会话副本：移除注册表条目与离线缓冲，
     * 使本节点不再为该客户端缓存消息，避免客户端再次接入时重复投递。
     * @author wcdk

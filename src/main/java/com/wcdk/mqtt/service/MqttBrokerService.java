@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
+import com.wcdk.mqtt.cluster.BrokerJournal;
 import com.wcdk.mqtt.cluster.MqttClusterManager;
 import com.wcdk.mqtt.config.MqttProperties;
 import com.wcdk.mqtt.core.MqttBrokerMessage;
@@ -14,6 +15,7 @@ import com.wcdk.mqtt.core.MqttTopicMatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /***
@@ -29,16 +31,35 @@ public class MqttBrokerService {
     private final MqttSessionRegistry registry;
     private final MqttMessageLog messageLog;
     private final ObjectProvider<MqttClusterManager> clusterManagerProvider;
+    private final ObjectProvider<BrokerJournal> journalProvider;
     private final Instant startedAt = Instant.now();
 
+    @Autowired
     public MqttBrokerService(MqttProperties properties,
                              MqttSessionRegistry registry,
                              MqttMessageLog messageLog,
-                             ObjectProvider<MqttClusterManager> clusterManagerProvider) {
+                             ObjectProvider<MqttClusterManager> clusterManagerProvider,
+                             ObjectProvider<BrokerJournal> journalProvider) {
         this.properties = properties;
         this.registry = registry;
         this.messageLog = messageLog;
         this.clusterManagerProvider = clusterManagerProvider;
+        this.journalProvider = journalProvider;
+    }
+
+    /***
+    * 兼容未启用本地日志的构造方式，供单元测试与嵌入式使用。
+    * @author wcdk
+    * @param properties 配置
+    * @param registry 会话注册表
+    * @param messageLog 消息日志
+    * @param clusterManagerProvider 集群管理器提供者
+    ***/
+    public MqttBrokerService(MqttProperties properties,
+                             MqttSessionRegistry registry,
+                             MqttMessageLog messageLog,
+                             ObjectProvider<MqttClusterManager> clusterManagerProvider) {
+        this(properties, registry, messageLog, clusterManagerProvider, null);
     }
 
     /***
@@ -61,6 +82,22 @@ public class MqttBrokerService {
                     clusterManager == null ? 1 : clusterManager.quorumSize());
             return false;
         }
+        // QoS 大于 0 的消息先落盘再确认：崩溃回放时即使尚未投递也能重建离线队列
+        if (message.qos() > 0) {
+            BrokerJournal journal = journal();
+            if (journal != null && journal.isFailed()) {
+                log.error("本地状态日志写入失败，拒绝持久写入，主题：{}", message.topic());
+                return false;
+            }
+            if (journal != null && journal.isRunning()) {
+                try {
+                    journal.appendMessage(message);
+                } catch (IllegalStateException ex) {
+                    log.error("消息持久化失败，拒绝确认，主题：{}，异常信息：{}", message.topic(), ex.getMessage());
+                    return false;
+                }
+            }
+        }
         // 本地投递（含保留消息与离线缓冲）
         registry.deliver(message);
         // 集群广播，对等节点收到后仅做本地投递，不再回环广播
@@ -69,6 +106,10 @@ public class MqttBrokerService {
             clusterManager.broadcastPublish(message);
         }
         return true;
+    }
+
+    private BrokerJournal journal() {
+        return journalProvider == null ? null : journalProvider.getIfAvailable();
     }
 
     /***

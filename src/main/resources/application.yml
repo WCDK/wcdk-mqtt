@@ -30,6 +30,11 @@ wcdk:
       # 单会话 QoS>0 出站待确认消息上限，超出判定慢消费者并断开，防止不确认的客户端撑爆堆内存
       max-inflight-messages: 128
       message-log-capacity: 500
+      # MQTT 接入端 TLS：启用后额外绑定加密端口，明文端口保持兼容
+      tls-enabled: false
+      tls-port: 8883
+      tls-cert-path:
+      tls-key-path:
     # 认证与控制台安全配置
     security:
       anonymous: true
@@ -78,6 +83,16 @@ wcdk:
       state-sync-batch-bytes: 524288
       # 集群单帧最大字节数，0 表示按负载上限、离线队列与在途上限自动推算最坏会话快照
       max-frame-bytes: 0
+    # 本地状态日志：QoS>0 消息确认前落盘，重启后回放恢复离线队列
+    persistence:
+      enabled: true
+      path: ./data/wcdk-mqtt
+      # 组提交窗口，窗口内记录合并为一次刷盘
+      group-commit-millis: 2
+      # 超过阈值后写全量快照并清空日志
+      compact-threshold-bytes: 67108864
+      compact-check-seconds: 60
+      flush-timeout-millis: 5000
     # 网页控制台
     console:
       enabled: true

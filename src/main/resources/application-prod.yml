@@ -1,0 +1,32 @@
+# 生产环境配置模板：使用 --spring.profiles.active=prod 启用。
+# 启动自检会校验本文件中的关键项，缺失或使用默认值时拒绝启动。
+wcdk:
+  mqtt:
+    broker:
+      # 接入端加密端口，建议生产只开放 8883 或由反向代理终止 TLS
+      tls-enabled: ${WCDK_MQTT_TLS_ENABLED:true}
+      tls-port: ${WCDK_MQTT_TLS_PORT:8883}
+      tls-cert-path: ${WCDK_MQTT_TLS_CERT_PATH:}
+      tls-key-path: ${WCDK_MQTT_TLS_KEY_PATH:}
+    security:
+      # 禁止匿名接入，账号密码必须由环境变量注入
+      anonymous: false
+      username: ${WCDK_MQTT_USERNAME}
+      password: ${WCDK_MQTT_PASSWORD}
+      console-username: ${WCDK_MQTT_CONSOLE_USERNAME}
+      console-password: ${WCDK_MQTT_CONSOLE_PASSWORD}
+    acl:
+      # 默认拒绝，只放行显式配置的规则
+      enabled: true
+      default-policy: deny
+      rules: []
+    cluster:
+      require-auth: true
+      tls-enabled: ${WCDK_MQTT_CLUSTER_TLS_ENABLED:true}
+      tls-cert-path: ${WCDK_MQTT_CLUSTER_TLS_CERT_PATH:}
+      tls-key-path: ${WCDK_MQTT_CLUSTER_TLS_KEY_PATH:}
+      tls-trust-cert-path: ${WCDK_MQTT_CLUSTER_TLS_TRUST_CERT_PATH:}
+
+logging:
+  level:
+    com.wcdk.mqtt: info

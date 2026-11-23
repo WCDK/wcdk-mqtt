@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /***
 * 保留消息存储，按主题保存最近一条 retained 消息。
@@ -23,6 +24,9 @@ public class MqttRetainedStore {
 
     /** 本地版本时钟，保证同一节点生成的版本严格递增且不早于当前时间 */
     private long versionClock;
+
+    /** 条目真正发生变化后的监听器，用于本地持久化，低版本冲突不触发 */
+    private Consumer<RetainedEntry> changeListener;
 
     public MqttRetainedStore() {
         this(DEFAULT_TOMBSTONE_TTL_MILLIS);
@@ -69,18 +73,37 @@ public class MqttRetainedStore {
             // 采纳外部版本，保证本节点后续写入的版本高于已见过的远端版本（缓解节点时钟偏差）
             observeVersion(version);
         }
+        final RetainedEntry[] observed = new RetainedEntry[2];
         retained.compute(topic, (key, existing) -> {
+            observed[0] = existing;
+            RetainedEntry next;
             if (version > 0) {
                 if (existing != null && compare(version, message.messageId(),
                         existing.version(), existing.message().messageId()) <= 0) {
-                    return existing;
+                    next = existing;
+                } else {
+                    next = new RetainedEntry(normalized, version);
                 }
-                return new RetainedEntry(normalized, version);
+            } else {
+                long existingVersion = existing == null ? 0L : existing.version();
+                next = new RetainedEntry(normalized, nextVersion(existingVersion));
             }
-            long existingVersion = existing == null ? 0L : existing.version();
-            long nextVersion = nextVersion(existingVersion);
-            return new RetainedEntry(normalized, nextVersion);
+            observed[1] = next;
+            return next;
         });
+        Consumer<RetainedEntry> listener = changeListener;
+        if (listener != null && observed[1] != null && observed[1] != observed[0]) {
+            listener.accept(observed[1]);
+        }
+    }
+
+    /***
+    * 注册保留消息变更监听器，启动时在日志回放完成后设置，避免回放内容被重复写入日志。
+    * @author wcdk
+    * @param listener 监听器，null 表示取消
+    ***/
+    public void setChangeListener(Consumer<RetainedEntry> listener) {
+        this.changeListener = listener;
     }
 
     /***

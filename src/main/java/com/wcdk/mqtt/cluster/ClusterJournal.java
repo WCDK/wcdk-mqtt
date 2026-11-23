@@ -1,5 +1,7 @@
 package com.wcdk.mqtt.cluster;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -51,24 +53,65 @@ final class ClusterJournal implements AutoCloseable {
 
     /** 在本地刷盘成功后返回记录偏移。 */
     synchronized long append(byte[] record) throws IOException {
+        return appendAll(List.of(record)).get(0);
+    }
+
+    /***
+    * 批量追加记录并只刷盘一次，供组提交使用。
+    * @author wcdk
+    * @param records 记录列表
+    * @return 每条记录的起始偏移
+    ***/
+    synchronized List<Long> appendAll(List<byte[]> records) throws IOException {
         if (failed) {
             throw new IOException("集群日志写入失败，必须重新打开后才能写入");
         }
-        if (record.length == 0 || record.length > maxRecordBytes) {
-            throw new IllegalArgumentException("集群日志记录长度超限");
+        if (records == null || records.isEmpty()) {
+            return List.of();
         }
-        long offset = channel.position();
+        for (byte[] record : records) {
+            if (record == null || record.length == 0 || record.length > maxRecordBytes) {
+                throw new IllegalArgumentException("集群日志记录长度超限");
+            }
+        }
         ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES);
-        header.putInt(record.length).putInt(checksum(record)).flip();
+        List<Long> offsets = new ArrayList<>(records.size());
         try {
-            writeFully(header);
-            writeFully(ByteBuffer.wrap(record));
+            for (byte[] record : records) {
+                offsets.add(channel.position());
+                header.clear();
+                header.putInt(record.length).putInt(checksum(record)).flip();
+                writeFully(header);
+                writeFully(ByteBuffer.wrap(record));
+            }
             channel.force(true);
-            return offset;
+            return offsets;
         } catch (IOException failure) {
             failed = true;
             throw failure;
         }
+    }
+
+    /***
+    * 写入状态快照后清空日志，完成一次压缩点。
+    * @author wcdk
+    ***/
+    synchronized void truncate() throws IOException {
+        if (failed) {
+            throw new IOException("集群日志写入失败，必须重新打开后才能写入");
+        }
+        channel.truncate(0);
+        channel.position(0);
+        channel.force(true);
+    }
+
+    /***
+    * 返回当前日志字节数。
+    * @author wcdk
+    * @return 日志长度
+    ***/
+    synchronized long size() throws IOException {
+        return channel.size();
     }
 
     private void recover(RecordReader reader) throws IOException {

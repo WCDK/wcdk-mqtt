@@ -26,6 +26,9 @@ public class MqttProperties {
     /** 集群配置 */
     private Cluster cluster = new Cluster();
 
+    /** 本地持久化配置 */
+    private Persistence persistence = new Persistence();
+
     /** 管理控制台配置 */
     private Console console = new Console();
 
@@ -80,6 +83,18 @@ public class MqttProperties {
 
         /** 最近日志消息容量 */
         private int messageLogCapacity = 500;
+
+        /** 是否启用 MQTT 接入端 TLS，启用后额外绑定一个加密端口，不影响原有明文端口 */
+        private boolean tlsEnabled;
+
+        /** MQTT 接入端 TLS 监听端口，默认 8883 */
+        private int tlsPort = 8883;
+
+        /** TLS 证书链文件路径（PEM） */
+        private String tlsCertPath;
+
+        /** TLS 私钥文件路径（PEM，PKCS#8） */
+        private String tlsKeyPath;
     }
 
     /***
@@ -239,6 +254,35 @@ public class MqttProperties {
          * 手工配置需大于 {@code state-sync-batch-bytes}，并覆盖单个会话快照的最坏大小。
          */
         private int maxFrameBytes;
+    }
+
+    /***
+    * 本地持久化配置：消息与会话状态先写本地日志再确认，崩溃后回放恢复。
+    * @author wcdk
+    ***/
+    @Data
+    public static class Persistence {
+
+        /** 是否启用本地持久化 */
+        private boolean enabled = true;
+
+        /** 日志与快照存放目录 */
+        private String path = "./data/wcdk-mqtt";
+
+        /** 组提交等待窗口，窗口内记录合并为一次刷盘 */
+        private int groupCommitMillis = 2;
+
+        /** 单条日志记录最大字节数，默认按负载上限与 Base64 放大推算 */
+        private int maxRecordBytes;
+
+        /** 超过该字节数后在下一次巡检写入状态快照并清空日志 */
+        private long compactThresholdBytes = 64L * 1024 * 1024;
+
+        /** 压缩巡检周期秒数 */
+        private int compactCheckSeconds = 60;
+
+        /** 等待持久化完成的最长时间，超时后不允许发送确认 */
+        private long flushTimeoutMillis = 5000;
     }
 
     /***
