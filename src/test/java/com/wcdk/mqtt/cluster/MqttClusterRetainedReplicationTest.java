@@ -72,6 +72,9 @@ class MqttClusterRetainedReplicationTest {
     @Autowired
     private MqttBrokerServer brokerServerA;
 
+    @Autowired
+    private MqttSessionRegistry registryA;
+
     /** 第二个对等节点 node-b 的 Spring 上下文 */
     private static ConfigurableApplicationContext nodeBContext;
 
@@ -97,6 +100,7 @@ class MqttClusterRetainedReplicationTest {
                         "--wcdk.mqtt.cluster.advertise-host=127.0.0.1",
                         "--wcdk.mqtt.cluster.peers[0]=127.0.0.1:" + CLUSTER_PORT_A,
                         "--wcdk.mqtt.cluster.reconnect-delay-millis=1000",
+                        "--wcdk.mqtt.cluster.max-frame-bytes=98304",
                         "--wcdk.mqtt.cluster.username=cluster-user",
                         "--wcdk.mqtt.cluster.password=cluster-secret"
                 });
@@ -112,6 +116,31 @@ class MqttClusterRetainedReplicationTest {
         if (nodeBContext != null) {
             nodeBContext.close();
             nodeBContext = null;
+        }
+    }
+
+    /** 验证重连全量同步遵守对端公布的较小帧上限。 */
+    @Test
+    void reconnectShouldSyncRetainedWithinRemoteFrameLimit() {
+        awaitPeerConnected();
+        stopNodeB();
+        String prefix = "cluster/retained-sync/" + UUID.randomUUID() + "/主题\\";
+        byte[] payload = new byte[64 * 1024];
+        try {
+            for (int i = 0; i < 12; i++) {
+                registryA.retainedStore().store(new MqttBrokerMessage(null, prefix + i, payload, 1, true));
+            }
+            startNodeB();
+            for (int i = 0; i < 12; i++) {
+                String topic = prefix + i;
+                awaitRetainedPresent(topic);
+                assertThat(registryB.retainedStore().findByFilter(topic).getFirst().payload())
+                        .containsExactly(payload);
+            }
+        } finally {
+            for (int i = 0; i < 12; i++) {
+                registryA.retainedStore().store(new MqttBrokerMessage(null, prefix + i, new byte[0], 1, true));
+            }
         }
     }
 

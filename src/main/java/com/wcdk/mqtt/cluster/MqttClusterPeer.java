@@ -31,6 +31,7 @@ public class MqttClusterPeer {
     private final Connection connection;
     private final MqttClusterManager manager;
     private final ObjectMapper objectMapper;
+    private volatile int remoteFrameLimit = 1024 * 1024;
     private final String localNodeId;
     /** 本节点主动拨号建立返回 true，被动接受返回 false */
     @Getter
@@ -260,10 +261,36 @@ public class MqttClusterPeer {
             log.warn("集群事件序列化失败，事件类型：{}，异常信息：{}", type, ex.getMessage());
             return;
         }
-        // 末尾补换行符作为帧分隔
+        emitEncodedLine(type, line);
+    }
+
+    void setRemoteFrameLimit(Object advertised) {
+        if (advertised instanceof Integer limit && limit > 0) {
+            remoteFrameLimit = limit;
+        }
+    }
+
+    int remoteFrameLimit() {
+        return remoteFrameLimit;
+    }
+
+    /** 仅在握手后有序发送任务内调用，按实际 JSON 字节数校验。 */
+    boolean sendSyncFrame(ClusterEventType type, Map<String, Object> payload)
+            throws com.fasterxml.jackson.core.JsonProcessingException {
+        byte[] line = objectMapper.writeValueAsBytes(new ClusterEvent(type, localNodeId, payload));
+        if (line.length > remoteFrameLimit) {
+            log.warn("集群同步帧超出对端上限，节点：{}，类型：{}，字节数：{}，上限：{}",
+                    remoteNodeId, type, line.length, remoteFrameLimit);
+            return false;
+        }
+        return emitEncodedLine(type, line);
+    }
+
+    private boolean emitEncodedLine(ClusterEventType type, byte[] line) {
+        // 接收端限额仅计算换行符前的内容。
         byte[] frame = Arrays.copyOf(line, line.length + 1);
         frame[line.length] = '\n';
-        emitFrame(type, Unpooled.wrappedBuffer(frame));
+        return emitFrame(type, Unpooled.wrappedBuffer(frame));
     }
 
     /***
@@ -272,12 +299,12 @@ public class MqttClusterPeer {
     * @param type 事件类型
     * @param buffer 编码后的帧
     ***/
-    private void emitFrame(ClusterEventType type, io.netty.buffer.ByteBuf buffer) {
+    private boolean emitFrame(ClusterEventType type, io.netty.buffer.ByteBuf buffer) {
         // 单写者串行化：unicast Sink 不保证多生产者线程安全
         synchronized (sendLock) {
             if (closed) {
                 buffer.release();
-                return;
+                return false;
             }
             Sinks.EmitResult result = outboundSink.tryEmitNext(buffer);
             // 串行化后仍偶发非序列化失败时短暂让出 CPU，避免 Thread.yield 忙等污染事件循环
@@ -286,7 +313,7 @@ public class MqttClusterPeer {
                 result = outboundSink.tryEmitNext(buffer);
             }
             if (result.isSuccess()) {
-                return;
+                return true;
             }
             // 未入队的缓冲必须释放，避免包装内存泄漏
             buffer.release();
@@ -297,6 +324,7 @@ public class MqttClusterPeer {
             } else {
                 log.warn("集群事件写出失败，事件类型：{}，远端节点：{}，原因：{}", type, remoteNodeId, result);
             }
+            return false;
         }
     }
 
@@ -324,6 +352,7 @@ public class MqttClusterPeer {
     private Map<String, Object> helloPayload() {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("nodeId", localNodeId);
+        payload.put("maxFrameBytes", manager.clusterMaxFrameLength());
         payload.put("advertiseAddress", manager.advertisedAddress());
         String username = manager.clusterUsername();
         if (username != null) {

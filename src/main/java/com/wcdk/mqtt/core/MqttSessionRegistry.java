@@ -49,6 +49,9 @@ public class MqttSessionRegistry {
     private final Object routingIndexLock = new Object();
     /** 同一 clientId 的接入与移除串行化分片锁，避免同名客户端并发接入出现双在线 */
     private static final int REGISTRATION_LOCK_STRIPES = 64;
+
+    /** 共享订阅成员表中本地成员的属主标记，ConcurrentHashMap 不接受 null 值 */
+    private static final String LOCAL_NODE_MARKER = "";
     private final Object[] registrationLocks = new Object[REGISTRATION_LOCK_STRIPES];
 
     /**
@@ -74,6 +77,14 @@ public class MqttSessionRegistry {
     private final Set<String> remoteOfflineWildcardFilters = ConcurrentHashMap.newKeySet();
     /** 客户端ID → 已登记的离线过滤器集合，用于快照变更时做增量差集 */
     private final Map<String, Set<String>> remoteOfflineClientFilters = new ConcurrentHashMap<>();
+
+    /**
+     * 跨节点共享订阅成员视图：共享键（组名 + 实际过滤器）→ 客户端 ID → 属主节点 ID。
+     * 本地成员的属主节点是 null，所有节点凭同一份成员集合和消息 ID 做确定性选择，无需协调者。
+     */
+    private final Map<String, Map<String, String>> sharedGroupMembers = new ConcurrentHashMap<>();
+    /** 客户端 ID → 已登记的共享键集合，用于订阅变更时增量移除 */
+    private final Map<String, Set<String>> sharedClientKeys = new ConcurrentHashMap<>();
 
     /** 概览统计缓存锁与结果，避免控制台高频轮询反复遍历全部会话与订阅。 */
     private final Object statisticsLock = new Object();
@@ -344,7 +355,15 @@ public class MqttSessionRegistry {
             return;
         }
         String clientId = session.clientId();
-        Set<String> currentFilters = new HashSet<>(session.subscriptionFilterNames());
+        Set<String> currentFilters = new HashSet<>();
+        Set<String> sharedKeys = new HashSet<>();
+        for (String filter : session.subscriptionFilterNames()) {
+            if (MqttTopicMatcher.parseSharedFilter(filter) == null) {
+                currentFilters.add(filter);
+            } else {
+                sharedKeys.add(filter);
+            }
+        }
         synchronized (routingIndexLock) {
             Set<String> indexedFilters = clientFilterIndex.get(clientId);
             if (indexedFilters != null) {
@@ -364,7 +383,43 @@ public class MqttSessionRegistry {
             } else {
                 clientFilterIndex.put(clientId, currentFilters);
             }
+            // 本地成员以空串标记属主节点，选择逻辑只使用客户端 ID
+            updateSharedMembers(clientId, LOCAL_NODE_MARKER, sharedKeys);
         }
+    }
+
+    /***
+    * 增量维护共享订阅成员视图：移除客户端不再订阅的共享键并登记新的键。
+    * 调用方必须持有 routingIndexLock。
+    * @author wcdk
+    * @param clientId 客户端 ID
+    * @param nodeId 属主节点 ID，本地成员为 null
+    * @param desiredKeys 当前订阅的共享键集合
+    ***/
+    private void updateSharedMembers(String clientId, String nodeId, Set<String> desiredKeys) {
+        Set<String> previous = sharedClientKeys.get(clientId);
+        if (previous != null) {
+            for (String key : previous) {
+                if (desiredKeys.contains(key)) {
+                    continue;
+                }
+                Map<String, String> members = sharedGroupMembers.get(key);
+                if (members != null) {
+                    members.remove(clientId);
+                    if (members.isEmpty()) {
+                        sharedGroupMembers.remove(key, members);
+                    }
+                }
+            }
+        }
+        if (desiredKeys.isEmpty()) {
+            sharedClientKeys.remove(clientId);
+            return;
+        }
+        for (String key : desiredKeys) {
+            sharedGroupMembers.computeIfAbsent(key, ignored -> new ConcurrentHashMap<>()).put(clientId, nodeId);
+        }
+        sharedClientKeys.put(clientId, Set.copyOf(desiredKeys));
     }
 
     /***
@@ -377,6 +432,7 @@ public class MqttSessionRegistry {
             return;
         }
         synchronized (routingIndexLock) {
+            updateSharedMembers(clientId, LOCAL_NODE_MARKER, Set.of());
             Set<String> indexedFilters = clientFilterIndex.remove(clientId);
             if (indexedFilters == null) {
                 return;
@@ -445,8 +501,21 @@ public class MqttSessionRegistry {
         String clientId = snapshot.getClientId();
         String nodeId = snapshot.getOwnerNodeId();
         Set<String> filters = new HashSet<>();
+        Set<String> offlineFilters = new HashSet<>();
+        Set<String> sharedKeys = new HashSet<>();
         if (snapshot.getSubscriptions() != null) {
-            filters.addAll(snapshot.getSubscriptions().keySet());
+            for (String key : snapshot.getSubscriptions().keySet()) {
+                MqttTopicMatcher.SharedFilter shared = MqttTopicMatcher.parseSharedFilter(key);
+                if (shared == null) {
+                    filters.add(key);
+                    offlineFilters.add(key);
+                } else {
+                    sharedKeys.add(key);
+                    // 共享订阅按真实过滤器登记转发索引，使发布节点把消息发给含小组成员的节点；
+                    // 共享订阅不缓冲离线消息，因此不进入离线索引
+                    filters.add(shared.topicFilter());
+                }
+            }
         }
         synchronized (routingIndexLock) {
             RemoteSubscription previous = remoteClientSubscriptions.remove(clientId);
@@ -462,7 +531,8 @@ public class MqttSessionRegistry {
             }
             // 离线持久会话索引与定向转发索引独立维护，仅登记离线且断开后仍保留的会话
             boolean offlinePersistent = snapshot.persistsAfterDisconnect() && !snapshot.isOnline();
-            updateRemoteOfflineIndex(clientId, offlinePersistent ? filters : Set.of());
+            updateRemoteOfflineIndex(clientId, offlinePersistent ? offlineFilters : Set.of());
+            updateSharedMembers(clientId, nodeId, sharedKeys);
         }
     }
 
@@ -481,7 +551,12 @@ public class MqttSessionRegistry {
                 removeRemoteFilters(previous);
             }
             updateRemoteOfflineIndex(clientId, Set.of());
+            updateSharedMembers(clientId, nodeIdOf(previous), Set.of());
         }
+    }
+
+    private static String nodeIdOf(RemoteSubscription subscription) {
+        return subscription == null ? null : subscription.nodeId();
     }
 
     /***
@@ -711,6 +786,8 @@ public class MqttSessionRegistry {
             int deliveryQos = MqttTopicMatcher.minQos(message.qos(), subscriptionQos);
             session.sendPublish(message, deliveryQos, false);
         }
+        // 共享订阅：所有节点用同一成员视图与消息 ID 选出唯一接收者，无需主节点协调
+        deliverShared(message);
         // 为集群中已知的离线持久会话缓冲，等待其接入本节点或由属主节点投递
         if (properties.getBroker().isOfflineQueue() && message.qos() > 0) {
             bufferForRemoteSessions(message);
@@ -720,6 +797,70 @@ public class MqttSessionRegistry {
             listener.onPublish(message, result);
         }
         return result;
+    }
+
+    /***
+    * 共享订阅投送：按消息 ID 在共享组成员中做确定性选择，命中本节点成员时才实际投递。
+    * 所有节点看到同一成员集合时结果一致；视图短暂不一致时由客户端 messageId 去重兜底。
+    * @author wcdk
+    * @param message 发布消息
+    ***/
+    private void deliverShared(MqttBrokerMessage message) {
+        if (sharedGroupMembers.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<String, Map<String, String>> group : sharedGroupMembers.entrySet()) {
+            MqttTopicMatcher.SharedFilter shared = MqttTopicMatcher.parseSharedFilter(group.getKey());
+            if (shared == null || !MqttTopicMatcher.matches(shared.topicFilter(), message.topic())) {
+                continue;
+            }
+            Map<String, String> members = group.getValue();
+            if (members.isEmpty()) {
+                continue;
+            }
+            String chosen = selectSharedMember(members.keySet(), message.messageId());
+            MqttSession session = chosen == null ? null : localSessions.get(chosen);
+            if (session == null || !acl.canSubscribe(session.username(), session.clientId(), message.topic())) {
+                // 接收者在其他节点，由该节点收到集群转发后独立完成投递
+                continue;
+            }
+            Integer subscriptionQos = session.subscriptionQos(group.getKey());
+            if (subscriptionQos == null) {
+                continue;
+            }
+            session.sendPublish(message, MqttTopicMatcher.minQos(message.qos(), subscriptionQos), false);
+        }
+    }
+
+    /***
+    *  rendezvous hashing：以客户端 ID 与消息 ID 计算分值，取最高分成员作为唯一接收者。
+    * @author wcdk
+    * @param members 共享组成员客户端 ID
+    * @param messageId 消息 ID
+    * @return 选中的客户端 ID
+    ***/
+    private static String selectSharedMember(Set<String> members, String messageId) {
+        String seed = messageId == null ? "" : messageId;
+        String chosen = null;
+        int best = Integer.MIN_VALUE;
+        // 排序保证各节点的遍历顺序一致，从而得到相同的最大值选择结果
+        for (String clientId : new java.util.TreeSet<>(members)) {
+            int score = stableHash(clientId + '\u0000' + seed);
+            if (chosen == null || score > best || (score == best && clientId.compareTo(chosen) < 0)) {
+                chosen = clientId;
+                best = score;
+            }
+        }
+        return chosen;
+    }
+
+    private static int stableHash(String value) {
+        int hash = 0x811c9dc5;
+        for (int i = 0; i < value.length(); i++) {
+            hash ^= value.charAt(i);
+            hash *= 0x01000193;
+        }
+        return hash;
     }
 
     private List<MqttPublishListener> publishListenerSnapshot() {
@@ -810,7 +951,9 @@ public class MqttSessionRegistry {
     * @param subscriptionQos 订阅 QoS
     ***/
     public void sendRetained(MqttSession session, String topicFilter, int subscriptionQos) {
-        if (!properties.getBroker().isRetainedMessages() || session == null) {
+        // MQTT 5 规定共享订阅不补发保留消息
+        if (!properties.getBroker().isRetainedMessages() || session == null
+                || MqttTopicMatcher.parseSharedFilter(topicFilter) != null) {
             return;
         }
         for (MqttBrokerMessage retained : retainedStore.findByFilter(topicFilter)) {

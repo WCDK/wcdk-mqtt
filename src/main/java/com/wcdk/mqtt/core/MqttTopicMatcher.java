@@ -42,6 +42,39 @@ public final class MqttTopicMatcher {
     }
 
     /***
+    * MQTT 5 共享订阅过滤器解析结果。
+    * @author wcdk
+    * @param group 共享组名
+    * @param topicFilter 实际用于匹配的主题过滤器
+    ***/
+    public record SharedFilter(String group, String topicFilter) {
+    }
+
+    /***
+    * 解析 {@code $share/{group}/{filter}} 格式的共享订阅过滤器。
+    * @author wcdk
+    * @param filter 主题过滤器
+    * @return 共享订阅信息，普通订阅返回 null
+    ***/
+    public static SharedFilter parseSharedFilter(String filter) {
+        if (filter == null || !filter.startsWith("$share/")) {
+            return null;
+        }
+        String rest = filter.substring("$share/".length());
+        int slash = rest.indexOf('/');
+        if (slash <= 0 || slash == rest.length() - 1) {
+            return null;
+        }
+        String group = rest.substring(0, slash);
+        String topicFilter = rest.substring(slash + 1);
+        if (group.indexOf('/') >= 0 || group.indexOf('+') >= 0 || group.indexOf('#') >= 0
+                || !isValidTopicFilter(topicFilter)) {
+            return null;
+        }
+        return new SharedFilter(group, topicFilter);
+    }
+
+    /***
     * 判断主题是否命中过滤器，支持 + 单层通配与 # 多层通配。
     * @author wcdk
     ***/

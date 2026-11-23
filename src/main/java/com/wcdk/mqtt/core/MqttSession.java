@@ -942,6 +942,10 @@ public class MqttSession {
         private List<SnapshotMessage> inboundQos2 = new ArrayList<>();
         /** 离线队列随快照迁移，旧节点无该字段时为 null，按空队列处理 */
         private List<SnapshotMessage> offlineQueue = new ArrayList<>();
+        /** 分片序号，0 表示未分片 */
+        private int fragmentIndex;
+        /** 分片总数，0 或 1 表示完整快照 */
+        private int fragmentCount;
 
         /***
         * 判断快照对应会话断开后是否仍保留在对端注册表。
