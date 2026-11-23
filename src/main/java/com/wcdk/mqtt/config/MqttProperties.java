@@ -227,6 +227,18 @@ public class MqttProperties {
 
         /** 每个对等连接的待处理事件队列上限，溢出时断开连接并触发重新同步 */
         private int eventQueueCapacity = 4096;
+
+        /**
+         * 全量同步单帧目标字节数，默认 512 KiB。
+         * 批次同时受条数（100）与估算字节数约束，避免多条大负载经 Base64 编码后超过接收端单帧上限。
+         */
+        private int stateSyncBatchBytes = 512 * 1024;
+
+        /**
+         * 集群单帧最大字节数，0 表示按消息负载上限、离线队列与在途队列自动推算。
+         * 手工配置需大于 {@code state-sync-batch-bytes}，并覆盖单个会话快照的最坏大小。
+         */
+        private int maxFrameBytes;
     }
 
     /***

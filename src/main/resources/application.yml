@@ -74,6 +74,10 @@ wcdk:
       codec-threads: 0
       # 每个对等连接待处理事件队列上限，溢出时断开连接并触发重新同步
       event-queue-capacity: 4096
+      # 全量同步单帧目标字节数：批次同时受 100 条与估算字节数约束，避免大负载经 Base64 后超过帧上限
+      state-sync-batch-bytes: 524288
+      # 集群单帧最大字节数，0 表示按负载上限、离线队列与在途上限自动推算最坏会话快照
+      max-frame-bytes: 0
     # 网页控制台
     console:
       enabled: true

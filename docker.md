@@ -93,6 +93,10 @@ docker compose --profile cluster logs -f mqtt-node1
 | `WCDK_MQTT_CLUSTER_TLS_CERT_PATH` / `_KEY_PATH` | 集群证书与私钥（PEM），启用 TLS 时必填             |
 | `WCDK_MQTT_CLUSTER_TLS_TRUST_CERT_PATH`   | 互信 CA 证书，配置后启用双向认证                          |
 | `WCDK_MQTT_CLUSTER_TOMBSTONE_TTL_HOURS`   | 删除墓碑保留小时数，默认 168，必须大于节点最长离线时间    |
+| `WCDK_MQTT_CLUSTER_STATE_SYNC_BATCH_BYTES` | 全量同步单帧目标字节数，默认 524288；批次同时受 100 条与字节预算约束 |
+| `WCDK_MQTT_CLUSTER_MAX_FRAME_BYTES`       | 集群单帧上限，默认 `0` 表示按负载上限与队列长度自动推算；手工设置时必须覆盖最坏单会话快照 |
+
+> 全量同步的保留消息、会话快照与删除墓碑都按「最多 100 条或约 512 KiB」双阈值分批，Base64 编码后的实际长度计入预算。默认配置下（64 KiB 负载、100 条离线 + 128 条在途）帧上限自动推算为约 20 MiB，避免 13 条 64 KiB 保留消息（约 1.1 MiB）超过旧的 1 MiB 上限。
 
 ### 多数派与只读模式
 

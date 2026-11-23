@@ -1,5 +1,6 @@
 package com.wcdk.mqtt.cluster;
 
+import com.wcdk.mqtt.config.MqttProperties;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
@@ -22,6 +23,27 @@ final class ClusterFraming {
     private static final String DECODER_NAME = "lineDecoder";
 
     private ClusterFraming() {
+    }
+
+    /***
+    * 计算集群单帧长度上限。
+    * 显式配置优先；未配置时按“最坏单会话快照”推算：离线队列 + 在途队列全部为最大负载，
+    * 经 Base64 放大 4/3 后再预留 1 MiB 给 JSON 字段名与转义。
+    * @author wcdk
+    * @param properties 配置
+    * @return 单帧长度上限
+    ***/
+    static int resolveMaxFrameLength(MqttProperties properties) {
+        int configured = properties.getCluster().getMaxFrameBytes();
+        if (configured > 0) {
+            return Math.max(64 * 1024, configured);
+        }
+        int maxPayload = Math.max(1024, properties.getBroker().getMaxPayloadSize());
+        int messages = Math.max(1, properties.getBroker().getMaxOfflineMessages())
+                + Math.max(1, properties.getBroker().getMaxInflightMessages()) + 8;
+        long worstSnapshot = (long) maxPayload * 4 / 3 * messages + 1024L * 1024;
+        long bounded = Math.max(1024L * 1024, Math.min(Integer.MAX_VALUE - 8L, worstSnapshot));
+        return (int) bounded;
     }
 
     /***

@@ -31,8 +31,8 @@ class MqttClusterServer {
     * @param sslContext TLS 上下文，为空表示明文
     ***/
     void bind(SslContext sslContext) {
-        // 单帧上限按消息负载上限放宽，容纳 Base64 编码后的集群事件
-        int maxFrameLength = Math.max(1024 * 1024, properties.getBroker().getMaxPayloadSize() * 2 + 64 * 1024);
+        // 单帧上限按最坏单会话快照推算，容纳 Base64 编码后的集群事件
+        int maxFrameLength = ClusterFraming.resolveMaxFrameLength(properties);
         TcpServer tcpServer = TcpServer.create()
                 .host(properties.getCluster().getBindHost())
                 .port(properties.getCluster().getBindPort())

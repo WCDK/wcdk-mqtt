@@ -688,33 +688,54 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     * @param peer 对等连接
     ***/
     private void sendStateSync(MqttClusterPeer peer) {
+        // 批次同时受条数与估算字节数约束：单条大负载经 Base64 编码后会显著放大，
+        // 仅按 100 条分批可能让一帧远超接收端上限，导致对端分帧解码失败并中断同步。
+        int batchBytes = stateSyncBatchBytes();
         List<MqttRetainedStore.RetainedEntry> retained = registry.retainedStore().entries();
         int retainedBatches = 0;
-        for (int from = 0; from < retained.size(); from += STATE_SYNC_BATCH_SIZE) {
-            int to = Math.min(from + STATE_SYNC_BATCH_SIZE, retained.size());
-            List<Map<String, Object>> items = new ArrayList<>(to - from);
-            for (MqttRetainedStore.RetainedEntry entry : retained.subList(from, to)) {
-                items.add(messagePayload(entry.message(), entry.version()));
+        List<Map<String, Object>> retainedBatch = new ArrayList<>();
+        long retainedBatchBytes = 0;
+        for (MqttRetainedStore.RetainedEntry entry : retained) {
+            Map<String, Object> item = messagePayload(entry.message(), entry.version());
+            int itemBytes = estimateMessageItemBytes(item);
+            if (shouldFlushBatch(retainedBatch.size(), retainedBatchBytes, itemBytes, batchBytes)) {
+                if (!peer.send(ClusterEventType.RETAINED_SYNC, Map.of("messages", retainedBatch))) {
+                    log.debug("保留消息同步中止，远端节点：{}", peer.remoteNodeId());
+                    return;
+                }
+                retainedBatches++;
+                retainedBatch = new ArrayList<>();
+                retainedBatchBytes = 0;
             }
-            if (!peer.send(ClusterEventType.RETAINED_SYNC, Map.of("messages", items))) {
+            retainedBatch.add(item);
+            retainedBatchBytes += itemBytes;
+        }
+        if (!retainedBatch.isEmpty()) {
+            if (!peer.send(ClusterEventType.RETAINED_SYNC, Map.of("messages", retainedBatch))) {
                 log.debug("保留消息同步中止，远端节点：{}", peer.remoteNodeId());
                 return;
             }
             retainedBatches++;
         }
-        // 会话快照按批下发，避免 3 万级会话产生同等数量的帧并撑爆对端缓冲
-        List<MqttSession.SessionSnapshot> batch = new ArrayList<>(STATE_SYNC_BATCH_SIZE);
+        // 会话快照按批下发，避免 3 万级会话产生同等数量的帧并撑爆对端缓冲；
+        // 单个会话快照（含离线队列与在途消息）允许独占一帧，帧上限按最坏快照推算。
+        List<MqttSession.SessionSnapshot> batch = new ArrayList<>();
+        long batchBytesUsed = 0;
         int sessionCount = 0;
         for (MqttSession session : registry.sessions()) {
-            batch.add(session.snapshot());
-            sessionCount++;
-            if (batch.size() >= STATE_SYNC_BATCH_SIZE) {
+            MqttSession.SessionSnapshot snapshot = session.snapshot();
+            int itemBytes = estimateSnapshotBytes(snapshot);
+            if (shouldFlushBatch(batch.size(), batchBytesUsed, itemBytes, batchBytes)) {
                 if (!peer.send(ClusterEventType.SESSION_BATCH, Map.of("snapshots", batch))) {
                     log.debug("会话快照同步中止，远端节点：{}", peer.remoteNodeId());
                     return;
                 }
-                batch = new ArrayList<>(STATE_SYNC_BATCH_SIZE);
+                batch = new ArrayList<>();
+                batchBytesUsed = 0;
             }
+            batch.add(snapshot);
+            batchBytesUsed += itemBytes;
+            sessionCount++;
         }
         if (!batch.isEmpty()) {
             peer.send(ClusterEventType.SESSION_BATCH, Map.of("snapshots", batch));
@@ -722,13 +743,25 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         // 会话删除墓碑在快照之后下发：接收方先接收现存会话，再清理离线期间被删除的陈旧快照
         List<MqttSessionRegistry.SessionTombstone> tombstones = registry.removedSnapshotEntries();
         int tombstoneBatches = 0;
-        for (int from = 0; from < tombstones.size(); from += STATE_SYNC_BATCH_SIZE) {
-            int to = Math.min(from + STATE_SYNC_BATCH_SIZE, tombstones.size());
-            List<Map<String, Object>> items = new ArrayList<>(to - from);
-            for (MqttSessionRegistry.SessionTombstone tombstone : tombstones.subList(from, to)) {
-                items.add(Map.of("clientId", tombstone.clientId(), "version", tombstone.version()));
+        List<Map<String, Object>> tombstoneBatch = new ArrayList<>();
+        long tombstoneBatchBytes = 0;
+        for (MqttSessionRegistry.SessionTombstone tombstone : tombstones) {
+            Map<String, Object> item = Map.of("clientId", tombstone.clientId(), "version", tombstone.version());
+            int itemBytes = tombstone.clientId().length() * 2 + 64;
+            if (shouldFlushBatch(tombstoneBatch.size(), tombstoneBatchBytes, itemBytes, batchBytes)) {
+                if (!peer.send(ClusterEventType.SESSION_TOMBSTONE_BATCH, Map.of("tombstones", tombstoneBatch))) {
+                    log.debug("会话墓碑同步中止，远端节点：{}", peer.remoteNodeId());
+                    return;
+                }
+                tombstoneBatches++;
+                tombstoneBatch = new ArrayList<>();
+                tombstoneBatchBytes = 0;
             }
-            if (!peer.send(ClusterEventType.SESSION_TOMBSTONE_BATCH, Map.of("tombstones", items))) {
+            tombstoneBatch.add(item);
+            tombstoneBatchBytes += itemBytes;
+        }
+        if (!tombstoneBatch.isEmpty()) {
+            if (!peer.send(ClusterEventType.SESSION_TOMBSTONE_BATCH, Map.of("tombstones", tombstoneBatch))) {
                 log.debug("会话墓碑同步中止，远端节点：{}", peer.remoteNodeId());
                 return;
             }
@@ -737,6 +770,97 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         log.debug("已向节点 {} 同步状态，保留消息：{}（{}批），本地会话：{}，删除墓碑：{}（{}批）",
                 peer.remoteNodeId(), retained.size(), retainedBatches, sessionCount,
                 tombstones.size(), tombstoneBatches);
+    }
+
+    /***
+    * 判断当前批次是否需要先发送：达到条数上限，或再加入本项会超过字节预算。
+    * 空批次不触发发送，保证单个超大项也能独占一帧发出。
+    * @author wcdk
+    * @param batchSize 当前批次条数
+    * @param currentBytes 当前批次估算字节数
+    * @param itemBytes 待加入项估算字节数
+    * @param budget 单帧字节预算
+    * @return 需要先发送返回 true
+    ***/
+    static boolean shouldFlushBatch(int batchSize, long currentBytes, int itemBytes, int budget) {
+        return batchSize > 0 && (batchSize >= STATE_SYNC_BATCH_SIZE || currentBytes + itemBytes > budget);
+    }
+
+    /***
+    * 单帧字节预算：取配置值与帧上限的较小值，并为 JSON 包装预留 64 KiB。
+    * @author wcdk
+    * @return 字节预算
+    ***/
+    private int stateSyncBatchBytes() {
+        int configured = Math.max(16 * 1024, properties.getCluster().getStateSyncBatchBytes());
+        int frameReserve = Math.max(16 * 1024, clusterMaxFrameLength() - 64 * 1024);
+        return Math.min(configured, frameReserve);
+    }
+
+    /***
+    * 估算保留消息条目的 JSON 编码字节数（Base64 字符串长度即编码后长度）。
+    * @author wcdk
+    * @param item 消息负载
+    * @return 估算字节数
+    ***/
+    private static int estimateMessageItemBytes(Map<String, Object> item) {
+        long bytes = 128;
+        Object payload = item.get("payload");
+        if (payload != null) {
+            bytes += payload.toString().length();
+        }
+        Object topic = item.get("topic");
+        if (topic != null) {
+            bytes += topic.toString().length() * 2L;
+        }
+        return (int) Math.min(Integer.MAX_VALUE, bytes);
+    }
+
+    /***
+    * 估算会话快照的 JSON 编码字节数，覆盖订阅、发布主题与三类消息队列。
+    * @author wcdk
+    * @param snapshot 会话快照
+    * @return 估算字节数
+    ***/
+    private static int estimateSnapshotBytes(MqttSession.SessionSnapshot snapshot) {
+        long bytes = 512;
+        if (snapshot.getSubscriptions() != null) {
+            for (String filter : snapshot.getSubscriptions().keySet()) {
+                bytes += filter.length() * 2L + 24;
+            }
+        }
+        if (snapshot.getPublishedTopics() != null) {
+            for (String topic : snapshot.getPublishedTopics()) {
+                bytes += topic.length() * 2L + 8;
+            }
+        }
+        bytes += estimateSnapshotMessages(snapshot.getOutboundPending());
+        bytes += estimateSnapshotMessages(snapshot.getInboundQos2());
+        bytes += estimateSnapshotMessages(snapshot.getOfflineQueue());
+        return (int) Math.min(Integer.MAX_VALUE, bytes);
+    }
+
+    /***
+    * 估算快照消息列表的 JSON 编码字节数。
+    * @author wcdk
+    * @param messages 快照消息列表
+    * @return 估算字节数
+    ***/
+    private static long estimateSnapshotMessages(List<MqttSession.SnapshotMessage> messages) {
+        if (messages == null) {
+            return 0;
+        }
+        long bytes = 0;
+        for (MqttSession.SnapshotMessage message : messages) {
+            bytes += 128;
+            if (message.getPayload() != null) {
+                bytes += message.getPayload().length();
+            }
+            if (message.getTopic() != null) {
+                bytes += message.getTopic().length() * 2L;
+            }
+        }
+        return bytes;
     }
 
     /***
@@ -1511,7 +1635,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     * @return 帧长上限
     ***/
     private int clusterMaxFrameLength() {
-        return Math.max(1024 * 1024, properties.getBroker().getMaxPayloadSize() * 2 + 64 * 1024);
+        return ClusterFraming.resolveMaxFrameLength(properties);
     }
 
     /***
