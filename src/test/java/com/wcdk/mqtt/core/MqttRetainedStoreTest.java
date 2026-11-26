@@ -86,6 +86,24 @@ class MqttRetainedStoreTest {
         assertThat(store.versionOf("retain/local-topic")).isGreaterThan(futureVersion);
     }
 
+    /***
+    * 墓碑清理以删除发生时间为准：即使版本来自很久以前（或未来），也不能按版本误删/误留。
+    * @author wcdk
+    ***/
+    @Test
+    void tombstonePurgeShouldUseRemovalTimeInsteadOfVersion() {
+        MqttRetainedStore store = new MqttRetainedStore(60_000L);
+        long oldVersion = System.currentTimeMillis() - 10 * 60_000L;
+        store.store(message("retain/removed-at", ""), oldVersion);
+
+        // 若按版本判定，该墓碑会立即被清理；按删除时间则应保留
+        store.purgeExpiredTombstones(System.currentTimeMillis());
+        assertThat(store.entries()).hasSize(1);
+
+        store.purgeExpiredTombstones(System.currentTimeMillis() + 61_000L);
+        assertThat(store.entries()).isEmpty();
+    }
+
     private static MqttBrokerMessage message(String topic, String payload) {
         return new MqttBrokerMessage(null, topic, payload.getBytes(StandardCharsets.UTF_8), 1, true);
     }

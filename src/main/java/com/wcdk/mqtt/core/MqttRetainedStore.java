@@ -77,16 +77,17 @@ public class MqttRetainedStore {
         retained.compute(topic, (key, existing) -> {
             observed[0] = existing;
             RetainedEntry next;
+            long removedAt = isTombstone(normalized) ? System.currentTimeMillis() : 0L;
             if (version > 0) {
                 if (existing != null && compare(version, message.messageId(),
                         existing.version(), existing.message().messageId()) <= 0) {
                     next = existing;
                 } else {
-                    next = new RetainedEntry(normalized, version);
+                    next = new RetainedEntry(normalized, version, removedAt);
                 }
             } else {
                 long existingVersion = existing == null ? 0L : existing.version();
-                next = new RetainedEntry(normalized, nextVersion(existingVersion));
+                next = new RetainedEntry(normalized, nextVersion(existingVersion), removedAt);
             }
             observed[1] = next;
             return next;
@@ -209,7 +210,12 @@ public class MqttRetainedStore {
     public void purgeExpiredTombstones(long now) {
         retained.entrySet().removeIf(entry -> {
             RetainedEntry value = entry.getValue();
-            return isTombstone(value.message()) && now - value.version() > tombstoneTtlMillis;
+            if (!isTombstone(value.message())) {
+                return false;
+            }
+            // 以删除发生时间为准；旧版本条目没有 removedAt 时退回按版本判定
+            long removedAt = value.removedAt() > 0 ? value.removedAt() : value.version();
+            return now - removedAt > tombstoneTtlMillis;
         });
     }
 
@@ -254,9 +260,19 @@ public class MqttRetainedStore {
     }
 
     /***
-    * 保留消息条目，版本用于集群对账。
+    * 保留消息条目，版本用于集群对账，removedAt 记录删除墓碑的本地删除时刻。
     * @author wcdk
     ***/
-    public record RetainedEntry(MqttBrokerMessage message, long version) {
+    public record RetainedEntry(MqttBrokerMessage message, long version, long removedAt) {
+
+        /***
+        * 兼容旧调用：无删除时刻时按 0 处理，清理时退回使用版本。
+        * @author wcdk
+        * @param message 消息
+        * @param version 版本
+        ***/
+        public RetainedEntry(MqttBrokerMessage message, long version) {
+            this(message, version, 0L);
+        }
     }
 }

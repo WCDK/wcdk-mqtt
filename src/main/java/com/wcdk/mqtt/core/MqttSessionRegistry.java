@@ -1144,25 +1144,33 @@ public class MqttSessionRegistry {
         if (localSessions.containsKey(snapshot.getClientId())) {
             return;
         }
-        // 删除墓碑优先：版本不高于墓碑的迟到快照直接丢弃
-        RemovedSnapshot removed = removedSnapshots.get(snapshot.getClientId());
-        if (removed != null) {
-            if (snapshot.getStateVersion() > 0 && snapshot.getStateVersion() <= removed.version()) {
-                log.debug("忽略版本过旧的远端会话快照，客户端ID：{}，快照版本：{}，删除版本：{}",
-                        snapshot.getClientId(), snapshot.getStateVersion(), removed.version());
-                return;
+        String clientId = snapshot.getClientId();
+        // 在同一键上与 recordSessionTombstone 的 merge 原子串行：墓碑判定与快照写入不可分割，
+        // 否则并发的本地会话删除可能在“检查墓碑”与“写入快照”之间插入，导致已删除会话被复活
+        removedSnapshots.compute(clientId, (id, removed) -> {
+            if (localSessions.containsKey(id)) {
+                return removed;
             }
-            removedSnapshots.remove(snapshot.getClientId());
-        }
-        MqttSession.SessionSnapshot existing = remoteSnapshots.get(snapshot.getClientId());
-        if (existing != null && !isSnapshotNewer(snapshot, existing)) {
-            log.debug("忽略版本过旧的远端会话快照，客户端ID：{}，快照版本：{}，当前版本：{}",
-                    snapshot.getClientId(), snapshot.getStateVersion(), existing.getStateVersion());
-            return;
-        }
-        remoteSnapshots.put(snapshot.getClientId(), snapshot);
-        // 同步维护远端订阅索引，供发布时按主题定向转发
-        indexRemoteSnapshot(snapshot);
+            // 删除墓碑优先：版本不高于墓碑的迟到快照直接丢弃
+            if (removed != null
+                    && snapshot.getStateVersion() > 0
+                    && snapshot.getStateVersion() <= removed.version()) {
+                log.debug("忽略版本过旧的远端会话快照，客户端ID：{}，快照版本：{}，删除版本：{}",
+                        id, snapshot.getStateVersion(), removed.version());
+                return removed;
+            }
+            MqttSession.SessionSnapshot existing = remoteSnapshots.get(id);
+            if (existing != null && !isSnapshotNewer(snapshot, existing)) {
+                log.debug("忽略版本过旧的远端会话快照，客户端ID：{}，快照版本：{}，当前版本：{}",
+                        id, snapshot.getStateVersion(), existing.getStateVersion());
+                return removed;
+            }
+            remoteSnapshots.put(id, snapshot);
+            // 同步维护远端订阅索引，供发布时按主题定向转发
+            indexRemoteSnapshot(snapshot);
+            // 新快照已覆盖删除墓碑
+            return null;
+        });
     }
 
     /***
