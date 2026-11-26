@@ -4,10 +4,8 @@ import java.io.File;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -87,7 +85,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     /** 上一次记录的多数派状态，用于只在状态翻转时输出日志 */
     private volatile boolean quorumAvailable = true;
     /** 对等节点暂不可达时按节点暂存的发布消息，重连后补发，避免跨节点消息静默丢失 */
-    private final Map<String, Deque<MqttBrokerMessage>> pendingPeerPublishes = new ConcurrentHashMap<>();
+    private final Map<String, PendingPublishQueue> pendingPeerPublishes = new ConcurrentHashMap<>();
     /** 未拼装完成的会话快照分片，键为客户端 ID + 版本 + 属主 */
     private final ConcurrentMap<String, SnapshotFragments> sessionFragmentBuffer = new ConcurrentHashMap<>();
     /** 因缓冲容量不足丢弃的跨节点发布消息数 */
@@ -503,6 +501,12 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
                     peer.advertisedAddress(), event.type());
             peer.close();
             return;
+        } else if (!isTrustedOrigin(peer, event)) {
+            // 认证后仍校验事件来源：报文声明的发送方必须与本连接握手身份一致，防止伪造第三方节点事件
+            log.warn("集群事件来源与连接身份不一致，已丢弃并断开，连接节点：{}，声明来源：{}，事件类型：{}",
+                    peer.remoteNodeId(), event.from(), event.type());
+            peer.close();
+            return;
         }
         Map<String, Object> payload = event.payload();
         switch (event.type()) {
@@ -515,7 +519,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             }
             case PUBLISH -> handleClusterPublish(payload);
             case SESSION_UPSERT -> handleSessionUpsert(peer, payload);
-            case SESSION_BATCH -> handleSessionBatch(payload);
+            case SESSION_BATCH -> handleSessionBatch(peer, payload);
             case SESSION_TOMBSTONE_BATCH -> handleSessionTombstoneBatch(payload);
             case SESSION_CLAIM -> handleSessionClaim(payload);
             case SESSION_REMOVE -> handleSessionRemove(payload);
@@ -530,6 +534,35 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             }
             default -> log.debug("忽略未处理的集群事件类型：{}", event.type());
         }
+    }
+
+    /***
+    * 校验事件来源与连接握手身份是否一致。
+    * @author wcdk
+    * @param peer 对等连接
+    * @param event 事件
+    * @return 一致返回 true
+    ***/
+    private static boolean isTrustedOrigin(MqttClusterPeer peer, ClusterEvent event) {
+        String remoteNodeId = peer.remoteNodeId();
+        return remoteNodeId != null && remoteNodeId.equals(event.from());
+    }
+
+    /***
+    * 校验快照属主是否与连接身份一致：全量同步只下发本节点会话，
+    * 因此非本连接节点声明的快照一律视为伪造。
+    * @author wcdk
+    * @param peer 对等连接，为 null 时不校验（仅测试直接调用）
+    * @param snapshot 会话快照
+    * @return 属主一致或未声明属主返回 true
+    ***/
+    private static boolean isTrustedSnapshotOwner(MqttClusterPeer peer, MqttSession.SessionSnapshot snapshot) {
+        if (peer == null) {
+            return true;
+        }
+        String ownerNodeId = snapshot.getOwnerNodeId();
+        return ownerNodeId == null || ownerNodeId.isBlank()
+                || ownerNodeId.equals(peer.remoteNodeId());
     }
 
     /***
@@ -927,6 +960,11 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         if (snapshot == null || snapshot.getClientId() == null) {
             return;
         }
+        if (!isTrustedSnapshotOwner(peer, snapshot)) {
+            log.warn("会话快照属主与连接身份不一致，已丢弃，连接节点：{}，客户端ID：{}，声明属主：{}",
+                    peer.remoteNodeId(), snapshot.getClientId(), snapshot.getOwnerNodeId());
+            return;
+        }
         // C3：合并归属声明后，先释放本地副本再登记远端快照，避免同名会话双在线
         if (Boolean.TRUE.equals(payload.get("claim"))) {
             // 跳过过期声明：本地会话版本更新说明对端快照已陈旧，不能据此踢掉本地新连接
@@ -972,11 +1010,21 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     }
 
     /***
-    * 处理批量会话快照同步（新节点加入时的全量状态下发）。
+    * 处理批量会话快照同步（兼容测试直接调用，不校验来源）。
     * @author wcdk
     * @param payload 事件负载
     ***/
     void handleSessionBatch(Map<String, Object> payload) {
+        handleSessionBatch(null, payload);
+    }
+
+    /***
+    * 处理批量会话快照同步（新节点加入时的全量状态下发）。
+    * @author wcdk
+    * @param peer 发送事件的连接
+    * @param payload 事件负载
+    ***/
+    void handleSessionBatch(MqttClusterPeer peer, Map<String, Object> payload) {
         Object value = payload.get("snapshots");
         if (!(value instanceof List<?> items)) {
             return;
@@ -986,6 +1034,12 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
                 MqttSession.SessionSnapshot snapshot =
                         objectMapper.convertValue(item, MqttSession.SessionSnapshot.class);
                 if (snapshot == null || snapshot.getClientId() == null) {
+                    continue;
+                }
+                if (!isTrustedSnapshotOwner(peer, snapshot)) {
+                    log.warn("批量会话快照属主与连接身份不一致，已跳过，连接节点：{}，客户端ID：{}，声明属主：{}",
+                            peer == null ? null : peer.remoteNodeId(),
+                            snapshot.getClientId(), snapshot.getOwnerNodeId());
                     continue;
                 }
                 if (snapshot.getFragmentCount() > 1) {
@@ -1322,7 +1376,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     }
 
     /***
-    * 暂存节点不可达期间的跨节点发布，缓冲区满时丢弃最旧消息并累计告警。
+    * 暂存节点不可达期间的跨节点发布，按条数与字节双上限裁剪，超限时丢弃最旧消息并累计告警。
     * @author wcdk
     * @param nodeId 目标节点 ID
     * @param message 发布消息
@@ -1331,18 +1385,17 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         if (nodeId == null || message == null) {
             return;
         }
-        int capacity = Math.max(16, properties.getCluster().getEventQueueCapacity());
-        Deque<MqttBrokerMessage> queue = pendingPeerPublishes.computeIfAbsent(nodeId, key -> new ArrayDeque<>());
-        synchronized (queue) {
-            while (queue.size() >= capacity) {
-                queue.pollFirst();
-                long dropped = droppedClusterPublishes.incrementAndGet();
-                if (dropped == 1 || dropped % 1000 == 0) {
-                    log.warn("跨节点发布缓冲已满，丢弃最旧消息，目标节点：{}，累计丢弃：{}，缓冲上限：{}",
-                            nodeId, dropped, capacity);
-                }
+        MqttProperties.Cluster cluster = properties.getCluster();
+        PendingPublishQueue queue = pendingPeerPublishes.computeIfAbsent(nodeId,
+                key -> new PendingPublishQueue(cluster.getPendingPublishMaxMessages(),
+                        cluster.getPendingPublishMaxBytes()));
+        int droppedNow = queue.offer(message);
+        for (int i = 0; i < droppedNow; i++) {
+            long dropped = droppedClusterPublishes.incrementAndGet();
+            if (dropped == 1 || dropped % 1000 == 0) {
+                log.warn("跨节点发布缓冲已满，丢弃最旧消息，目标节点：{}，累计丢弃：{}，缓冲条数：{}，缓冲字节：{}",
+                        nodeId, dropped, queue.size(), queue.bytes());
             }
-            queue.addLast(message);
         }
     }
 
@@ -1363,7 +1416,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             if (peer.isClosed()) {
                 return;
             }
-            Deque<MqttBrokerMessage> queue = pendingPeerPublishes.get(nodeId);
+            PendingPublishQueue queue = pendingPeerPublishes.get(nodeId);
             if (queue != null) {
                 synchronized (queue) {
                     while (!peer.isClosed()) {
@@ -1398,10 +1451,21 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     ***/
     public int pendingPeerPublishCount() {
         int total = 0;
-        for (Deque<MqttBrokerMessage> queue : pendingPeerPublishes.values()) {
-            synchronized (queue) {
-                total += queue.size();
-            }
+        for (PendingPublishQueue queue : pendingPeerPublishes.values()) {
+            total += queue.size();
+        }
+        return total;
+    }
+
+    /***
+    * 当前各节点待补发的跨节点消息估算字节数，供控制台观测内存压力。
+    * @author wcdk
+    * @return 待补发消息估算字节数
+    ***/
+    public long pendingPeerPublishBytes() {
+        long total = 0;
+        for (PendingPublishQueue queue : pendingPeerPublishes.values()) {
+            total += queue.bytes();
         }
         return total;
     }

@@ -49,6 +49,7 @@ public class ClusterController {
             data.put("hasQuorum", clusterManager.hasQuorum());
             data.put("readOnly", !clusterManager.hasQuorum());
             data.put("pendingPublishes", clusterManager.pendingPeerPublishCount());
+            data.put("pendingPublishBytes", clusterManager.pendingPeerPublishBytes());
             data.put("droppedPublishes", clusterManager.droppedClusterPublishCount());
             data.put("requireAuth", properties.getCluster().isRequireAuth());
             data.put("tlsEnabled", properties.getCluster().isTlsEnabled());

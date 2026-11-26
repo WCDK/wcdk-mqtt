@@ -248,6 +248,21 @@ class ConsoleApiIntegrationTest {
                         assertThat(String.valueOf(value)).contains("主题"));
     }
 
+    /***
+    * 验证集群配置接口不回显通道密码，只暴露是否已配置。
+    * @author wcdk
+    ***/
+    @Test
+    void clusterConfigShouldNotExposePassword() {
+        client.get().uri("/api/cluster/risk/config")
+                .header(HttpHeaders.AUTHORIZATION, basicAuth("admin", "admin"))
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.password").doesNotExist()
+                .jsonPath("$.passwordConfigured").isEqualTo(false);
+    }
+
     private String basicAuth(String username, String password) {
         String token = username + ":" + password;
         return "Basic " + Base64.getEncoder().encodeToString(token.getBytes(StandardCharsets.UTF_8));

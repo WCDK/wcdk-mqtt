@@ -244,6 +244,15 @@ public class MqttProperties {
         private int eventQueueCapacity = 4096;
 
         /**
+         * 单个节点断连期间暂存的跨节点发布消息条数上限，超出时丢弃最旧消息。
+         * 与 {@code pending-publish-max-bytes} 共同生效，避免大负载场景下按条数估算失真。
+         */
+        private int pendingPublishMaxMessages = 1024;
+
+        /** 单个节点断连期间暂存的跨节点发布消息字节上限（按 Base64 放大后估算），默认 16 MiB */
+        private long pendingPublishMaxBytes = 16L * 1024 * 1024;
+
+        /**
          * 全量同步单帧目标字节数，默认 512 KiB。
          * 批次同时受条数（100）与估算字节数约束，避免多条大负载经 Base64 编码后超过接收端单帧上限。
          */

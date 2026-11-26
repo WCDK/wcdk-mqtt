@@ -444,8 +444,21 @@ public class MqttClientConnection implements MqttConnectionHandle {
                 ackPublish(1, packetId, (byte) 0);
             }
             case 2 -> {
-                // 保存消息等待 PUBREL，重复的 PUBREC 仅重发回执
-                current.saveInboundQos2(packetId, brokerMessage);
+                // 保存消息等待 PUBREL，重复的 PUBREC 仅重发回执；
+                // 超过会话级上限时拒绝新报文，避免只发 PUBLISH 不完成 PUBREL 耗尽内存
+                if (!current.saveInboundQos2(packetId, brokerMessage)) {
+                    if (protocolLevel >= 5) {
+                        emit(new MqttMessage(new MqttFixedHeader(
+                                io.netty.handler.codec.mqtt.MqttMessageType.PUBREC, false,
+                                MqttQoS.AT_LEAST_ONCE, false, 0),
+                                new MqttPubReplyMessageVariableHeader(packetId, (byte) 0x97, NO_PROPERTIES)));
+                    } else {
+                        log.warn("入站 QoS2 待确认消息超过上限，旧版协议断开连接，客户端ID：{}",
+                                current.clientId());
+                        close();
+                    }
+                    return;
+                }
                 emit(new MqttMessage(new MqttFixedHeader(
                         io.netty.handler.codec.mqtt.MqttMessageType.PUBREC, false,
                         MqttQoS.AT_LEAST_ONCE, false, 0),

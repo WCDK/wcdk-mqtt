@@ -258,6 +258,59 @@ class MqttSessionTest {
         assertThat(handle.closed).isTrue();
     }
 
+    /***
+    * 验证入站 QoS2 待确认消息有上限，超限拒绝新包 ID，重复包 ID 仍按幂等处理。
+    * @author wcdk
+    ***/
+    @Test
+    void inboundQos2ShouldRejectBeyondLimit() {
+        MqttSession session = new MqttSession("qos2-limit", true, null, "node-1");
+        MqttBrokerMessage message = new MqttBrokerMessage(null, "it/qos2",
+                "x".getBytes(StandardCharsets.UTF_8), 2, false);
+
+        for (int packetId = 1; packetId <= 512; packetId++) {
+            assertThat(session.saveInboundQos2(packetId, message)).isTrue();
+        }
+        assertThat(session.inboundQos2Count()).isEqualTo(512);
+
+        assertThat(session.saveInboundQos2(513, message)).isFalse();
+        assertThat(session.inboundQos2Count()).isEqualTo(512);
+        // 已存在的包 ID 不占用新槽位，重复 PUBLISH 仍返回成功以便补发 PUBREC
+        assertThat(session.saveInboundQos2(1, message)).isTrue();
+
+        session.removeInboundQos2(1);
+        assertThat(session.saveInboundQos2(513, message)).isTrue();
+    }
+
+    /***
+    * 验证发布主题展示缓存有上限，超过后淘汰最旧主题。
+    * @author wcdk
+    ***/
+    @Test
+    void publishedTopicsShouldBeBounded() {
+        MqttSession session = new MqttSession("published-limit", true, null, "node-1");
+        for (int i = 0; i < 300; i++) {
+            session.recordPublishedTopic("topic/" + i);
+        }
+
+        assertThat(session.publishedTopics()).hasSize(256);
+        assertThat(session.publishedTopics()).doesNotContain("topic/0");
+        assertThat(session.publishedTopics()).contains("topic/299");
+    }
+
+    /***
+    * 验证集群快照不再序列化发布主题，避免展示字段放大同步帧。
+    * @author wcdk
+    ***/
+    @Test
+    void snapshotShouldNotCarryPublishedTopics() {
+        MqttSession session = new MqttSession("published-snapshot", true, null, "node-1");
+        session.recordPublishedTopic("it/published");
+
+        assertThat(session.snapshot().getPublishedTopics()).isEmpty();
+        assertThat(session.publishedTopics()).contains("it/published");
+    }
+
     private static final class StubHandle implements MqttConnectionHandle {
 
         private boolean closed;

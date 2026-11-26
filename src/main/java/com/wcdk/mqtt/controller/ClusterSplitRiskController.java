@@ -137,7 +137,9 @@ public class ClusterSplitRiskController {
         config.put("nodeTimeoutMillis", cluster.getNodeTimeoutMillis());
         config.put("reconnectDelayMillis", cluster.getReconnectDelayMillis());
         config.put("username", cluster.getUsername());
-        config.put("password", cluster.getPassword());
+        // 凭据不通过接口回显，只暴露是否已配置，避免控制台账号泄露集群通道密码
+        config.put("passwordConfigured",
+                cluster.getPassword() != null && !cluster.getPassword().isBlank());
 
         return ResponseEntity.ok(config);
     }

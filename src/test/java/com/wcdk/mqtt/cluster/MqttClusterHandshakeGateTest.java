@@ -89,6 +89,78 @@ class MqttClusterHandshakeGateTest {
         }
     }
 
+    /***
+    * 验证认证后事件声明的发送方与握手身份不一致时被丢弃并断开连接。
+    * @author wcdk
+    ***/
+    @Test
+    void forgedFromShouldBeRejectedAfterAuthentication() throws Exception {
+        String nodeId = uniqueNodeId();
+        String forgedClientId = "forged-from-" + UUID.randomUUID().toString().substring(0, 8);
+        try (PeerConnection peer = new PeerConnection(CLUSTER_PORT)) {
+            peer.send(helloJson(nodeId) + "\n");
+            assertThat(peer.readUntil("HELLO_ACK", WAIT_TIMEOUT_MILLIS)).isTrue();
+
+            peer.send(sessionUpsert("rogue-node", forgedClientId, "rogue-node") + "\n");
+            assertThat(peer.awaitClosed(WAIT_TIMEOUT_MILLIS)).isTrue();
+        }
+        assertThat(sessionRegistry.remoteSnapshots()).doesNotContainKey(forgedClientId);
+    }
+
+    /***
+    * 验证快照属主与连接身份不一致时被忽略，且不会误断开正常连接。
+    * @author wcdk
+    ***/
+    @Test
+    void snapshotOwnerMismatchShouldBeIgnored() throws Exception {
+        String nodeId = uniqueNodeId();
+        String clientId = "owner-mismatch-" + UUID.randomUUID().toString().substring(0, 8);
+        try (PeerConnection peer = new PeerConnection(CLUSTER_PORT)) {
+            peer.send(helloJson(nodeId) + "\n");
+            assertThat(peer.readUntil("HELLO_ACK", WAIT_TIMEOUT_MILLIS)).isTrue();
+
+            // 来源合法但声明的快照属主是第三方节点：丢弃快照，连接保持
+            peer.send(sessionUpsert(nodeId, clientId, "rogue-node") + "\n");
+            Thread.sleep(300L);
+            assertThat(sessionRegistry.remoteSnapshots()).doesNotContainKey(clientId);
+
+            // 随后发送属主一致的合法快照应被接受，证明连接仍可用
+            peer.send(sessionUpsert(nodeId, clientId, nodeId) + "\n");
+            assertThat(awaitSnapshot(clientId)).isTrue();
+        }
+    }
+
+    /***
+    * 轮询等待快照被接收。
+    * @author wcdk
+    * @param clientId 客户端 ID
+    * @return 在超时前出现返回 true
+    ***/
+    private boolean awaitSnapshot(String clientId) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + WAIT_TIMEOUT_MILLIS;
+        while (System.currentTimeMillis() < deadline) {
+            if (sessionRegistry.remoteSnapshots().containsKey(clientId)) {
+                return true;
+            }
+            Thread.sleep(50L);
+        }
+        return false;
+    }
+
+    /***
+    * 构造会话快照事件报文。
+    * @author wcdk
+    * @param from 声明发送方
+    * @param clientId 客户端 ID
+    * @param ownerNodeId 声明快照属主
+    * @return JSON 行
+    ***/
+    private static String sessionUpsert(String from, String clientId, String ownerNodeId) {
+        return "{\"type\":\"SESSION_UPSERT\",\"from\":\"" + from + "\",\"payload\":{\"snapshot\":{"
+                + "\"clientId\":\"" + clientId + "\",\"ownerNodeId\":\"" + ownerNodeId + "\","
+                + "\"online\":true,\"stateVersion\":1}}}";
+    }
+
     private static String uniqueNodeId() {
         return "gate-" + UUID.randomUUID().toString().substring(0, 8);
     }

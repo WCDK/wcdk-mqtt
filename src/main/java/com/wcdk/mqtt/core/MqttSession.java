@@ -1,6 +1,7 @@
 package com.wcdk.mqtt.core;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,14 +52,24 @@ public class MqttSession {
 
     /** 订阅关系：主题过滤器 -> 订阅 QoS */
     private final Map<String, Integer> subscriptions = new ConcurrentHashMap<>();
-    /** 本会话发布过的主题，用于管理接口展示 */
-    private final Set<String> publishedTopics = ConcurrentHashMap.newKeySet();
+    /** 发布主题展示缓存上限，避免客户端长期发布不同主题造成内存膨胀 */
+    private static final int PUBLISHED_TOPICS_LIMIT = 256;
+    /** 本会话发布过的主题，用于管理接口展示；按访问顺序淘汰最久未使用的主题 */
+    private final Set<String> publishedTopics = Collections.synchronizedSet(
+            Collections.newSetFromMap(new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > PUBLISHED_TOPICS_LIMIT;
+                }
+            }));
     /** 出站待确认消息：包 ID -> 待确认消息 */
     private final Map<Integer, PendingOutbound> outboundPending = new ConcurrentHashMap<>();
     /** 入站 QoS 2 待发布消息：包 ID -> 消息 */
     private final Map<Integer, MqttBrokerMessage> inboundQos2 = new ConcurrentHashMap<>();
     /** 入站 QoS 1 已处理包 ID 缓存上限，超出后按插入顺序淘汰最旧记录 */
     private static final int INBOUND_QOS1_CACHE_LIMIT = 4096;
+    /** 入站 QoS 2 待确认消息上限，超限拒绝新报文，避免客户端用未完成 PUBREL 耗尽内存 */
+    private static final int INBOUND_QOS2_LIMIT = 512;
 
     /**
      * 进程级会话版本种子：以启动时刻为基准并保证进程内单调，
@@ -297,11 +308,33 @@ public class MqttSession {
     }
 
     public Set<String> publishedTopics() {
-        return Set.copyOf(publishedTopics);
+        synchronized (publishedTopics) {
+            return Set.copyOf(publishedTopics);
+        }
     }
 
+    /***
+    * 复制当前发布主题集合，调用方持有会话锁时仍需与并发写入互斥。
+    * @author wcdk
+    * @return 主题副本
+    ***/
+    private List<String> publishedTopicsSnapshot() {
+        synchronized (publishedTopics) {
+            return new ArrayList<>(publishedTopics);
+        }
+    }
+
+    /***
+    * 记录发布主题；超过展示上限时淘汰最久未使用的主题，避免无界增长。
+    * @author wcdk
+    * @param topic 主题
+    ***/
     public void recordPublishedTopic(String topic) {
-        if (topic != null && !topic.isBlank()) {
+        if (topic == null || topic.isBlank()) {
+            return;
+        }
+        synchronized (publishedTopics) {
+            // 底层 LinkedHashMap 通过 removeEldestEntry 自动淘汰最久未使用的主题
             publishedTopics.add(topic);
         }
     }
@@ -343,12 +376,23 @@ public class MqttSession {
 
     /***
     * 保存入站 QoS 2 报文，等待 PUBREL 后再发布。
+    * 超过会话级上限时拒绝新增包 ID，避免客户端只发 PUBLISH 不完成 PUBREL 造成内存膨胀。
     * @author wcdk
     * @param packetId 包 ID
     * @param message 消息
+    * @return 已保存或包 ID 已存在返回 true，超限拒绝返回 false
     ***/
-    public void saveInboundQos2(int packetId, MqttBrokerMessage message) {
-        inboundQos2.putIfAbsent(packetId, message);
+    public boolean saveInboundQos2(int packetId, MqttBrokerMessage message) {
+        if (inboundQos2.containsKey(packetId)) {
+            return true;
+        }
+        if (inboundQos2.size() >= INBOUND_QOS2_LIMIT) {
+            log.warn("会话入站 QoS2 待确认消息超过上限，拒绝新报文，客户端ID：{}，上限：{}",
+                    clientId, INBOUND_QOS2_LIMIT);
+            return false;
+        }
+        inboundQos2.put(packetId, message);
+        return true;
     }
 
     /***
@@ -641,7 +685,7 @@ public class MqttSession {
     private synchronized TransferState copyTransferState() {
         return new TransferState(
                 new LinkedHashMap<>(subscriptions),
-                new ArrayList<>(publishedTopics),
+                publishedTopicsSnapshot(),
                 new LinkedHashMap<>(outboundPending),
                 new LinkedHashMap<>(inboundQos2),
                 new ArrayList<>(offlineQueue),
@@ -657,8 +701,10 @@ public class MqttSession {
     private synchronized void applyTransferState(TransferState state) {
         subscriptions.clear();
         subscriptions.putAll(state.subscriptions());
-        publishedTopics.clear();
-        publishedTopics.addAll(state.publishedTopics());
+        synchronized (publishedTopics) {
+            publishedTopics.clear();
+            publishedTopics.addAll(state.publishedTopics());
+        }
         outboundPending.clear();
         outboundPending.putAll(state.outboundPending());
         inboundQos2.clear();
@@ -740,7 +786,8 @@ public class MqttSession {
         snapshot.setStateVersion(stateVersion.get());
         snapshot.setOnline(isActive());
         snapshot.setSubscriptions(new LinkedHashMap<>(subscriptions));
-        snapshot.setPublishedTopics(new ArrayList<>(publishedTopics));
+        // publishedTopics 只服务于本节点管理展示，不再进入集群快照，避免无界字段膨胀同步帧
+        snapshot.setPublishedTopics(List.of());
         snapshot.setPacketIdSequence(packetIdSequence.get());
         List<SnapshotMessage> pendingList = new ArrayList<>();
         for (PendingOutbound pending : outboundPending.values()) {
@@ -802,9 +849,11 @@ public class MqttSession {
         if (snapshot.getSubscriptions() != null) {
             subscriptions.putAll(snapshot.getSubscriptions());
         }
-        publishedTopics.clear();
-        if (snapshot.getPublishedTopics() != null) {
-            publishedTopics.addAll(snapshot.getPublishedTopics());
+        synchronized (publishedTopics) {
+            publishedTopics.clear();
+            if (snapshot.getPublishedTopics() != null) {
+                publishedTopics.addAll(snapshot.getPublishedTopics());
+            }
         }
         outboundPending.clear();
         if (snapshot.getOutboundPending() != null) {
@@ -822,6 +871,11 @@ public class MqttSession {
         inboundQos2.clear();
         if (snapshot.getInboundQos2() != null) {
             for (SnapshotMessage item : snapshot.getInboundQos2()) {
+                if (inboundQos2.size() >= INBOUND_QOS2_LIMIT) {
+                    log.warn("会话快照的入站 QoS2 待确认消息超过上限，已截断，客户端ID：{}，上限：{}",
+                            clientId, INBOUND_QOS2_LIMIT);
+                    break;
+                }
                 MqttBrokerMessage message = decodeMessage(item);
                 if (message != null && item.getPacketId() > 0) {
                     inboundQos2.put(item.getPacketId(), message);
