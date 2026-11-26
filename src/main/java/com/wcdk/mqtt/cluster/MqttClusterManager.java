@@ -86,6 +86,8 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     private volatile boolean quorumAvailable = true;
     /** 对等节点暂不可达时按节点暂存的发布消息，重连后补发，避免跨节点消息静默丢失 */
     private final Map<String, PendingPublishQueue> pendingPeerPublishes = new ConcurrentHashMap<>();
+    /** 拨号失败的指数退避状态，键为对等地址 */
+    private final ConcurrentMap<String, DialBackoff> dialBackoffs = new ConcurrentHashMap<>();
     /** 未拼装完成的会话快照分片，键为客户端 ID + 版本 + 属主 */
     private final ConcurrentMap<String, SnapshotFragments> sessionFragmentBuffer = new ConcurrentHashMap<>();
     /** 因缓冲容量不足丢弃的跨节点发布消息数 */
@@ -107,6 +109,9 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         this.registry = registry;
         this.objectMapper = objectMapper;
         this.clusterServer = new MqttClusterServer(properties, this);
+        // 节点 ID 在构造期解析：所有单例先于 SmartLifecycle.start 创建，
+        // 从而保证 MQTT 接入服务启动时能读到同一份节点 ID，不依赖 Bean 启动顺序
+        resolveNodeId();
         // 注册为会话监听器，把本节点会话变更同步给对等节点
         registry.addSessionListener(this);
     }
@@ -121,7 +126,6 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             log.info("集群功能已在配置中关闭，当前节点以单实例模式运行");
             return;
         }
-        resolveNodeId();
         resolveAdvertisedAddress();
         if (properties.getCluster().isRequireAuth() && clusterUsername() == null) {
             throw new IllegalStateException("集群已启用但未配置认证凭据：请设置 wcdk.mqtt.cluster.username/password，"
@@ -167,6 +171,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         peers.values().forEach(MqttClusterPeer::close);
         peers.clear();
         pendingPeerPublishes.clear();
+        dialBackoffs.clear();
         nodeStates.values().forEach(state -> state.setConnected(false));
         clusterServer.dispose();
         clusterServerSslContext = null;
@@ -694,7 +699,8 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
                 current.setConnected(true);
                 current.setDialed(peer.isDialed());
                 current.setLastSeenAt(Instant.now());
-                if (current.getConnectedAt() == null || replaced) {
+                // 以“离线 -> 在线”作为新连接起点，重连后 connectedAt 必须刷新
+                if (!current.isConnected() || replaced) {
                     current.setConnectedAt(Instant.now());
                 }
                 return current;
@@ -719,12 +725,43 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         if (remoteNodeId == null || !peers.remove(remoteNodeId, peer)) {
             return;
         }
-        ClusterNodeState state = nodeStates.get(remoteNodeId);
-        if (state != null) {
+        // 与 registerPeer 的 peers -> nodeStates 顺序配合：若新连接已登记 peers，
+        // 此处必须保留其在线状态，避免旧连接关闭把新连接误标为离线
+        nodeStates.computeIfPresent(remoteNodeId, (id, state) -> {
+            MqttClusterPeer current = peers.get(remoteNodeId);
+            if (current != null && !current.isClosed()) {
+                return state;
+            }
             state.setConnected(false);
-        }
+            return state;
+        });
         log.info("集群节点连接断开，节点ID：{}", remoteNodeId);
         refreshQuorumState();
+    }
+
+    /***
+    * 清理超过 TTL 的离线节点状态，避免节点视图与风险面板长期保留已下线节点。
+    * @author wcdk
+    * @param now 当前时刻，便于测试注入
+    * @return 被清理的节点数
+    ***/
+    int pruneStaleNodeStates(Instant now) {
+        long ttlHours = Math.max(1L, properties.getCluster().getNodeStateTtlHours());
+        Instant threshold = now.minusSeconds(ttlHours * 3600L);
+        int[] removed = new int[1];
+        nodeStates.entrySet().removeIf(entry -> {
+            ClusterNodeState state = entry.getValue();
+            if (state.isConnected() || peers.containsKey(entry.getKey())) {
+                return false;
+            }
+            Instant lastSeen = state.getLastSeenAt();
+            if (lastSeen == null || lastSeen.isBefore(threshold)) {
+                removed[0]++;
+                return true;
+            }
+            return false;
+        });
+        return removed[0];
     }
 
     /***
@@ -1630,6 +1667,11 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         }
         // 清理超时未收齐的快照分片，避免半途断连后长期占用内存
         sessionFragmentBuffer.values().removeIf(fragments -> fragments.stale(System.currentTimeMillis()));
+        int prunedStates = pruneStaleNodeStates(Instant.now());
+        if (prunedStates > 0) {
+            log.info("已清理超时离线节点状态，数量：{}，TTL小时：{}",
+                    prunedStates, properties.getCluster().getNodeStateTtlHours());
+        }
         List<String> configuredPeers = properties.getCluster().getPeers();
         if (configuredPeers == null) {
             return;
@@ -1736,6 +1778,11 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             selfAddresses.add(address);
             return;
         }
+        long now = System.currentTimeMillis();
+        DialBackoff backoff = dialBackoffs.get(address);
+        if (backoff != null && now < backoff.nextAttemptAt()) {
+            return;
+        }
         try {
             TcpClient client = TcpClient.create()
                     .host(host)
@@ -1749,12 +1796,40 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             if (clientSsl != null) {
                 client = client.secure(spec -> spec.sslContext(clientSsl));
             }
+            // 异步拨号：connectNow 会阻塞扫描线程，连接超时期间无法处理其它对等节点
             client.handle((inbound, outbound) -> wire(inbound, outbound, true, address))
-                    .connectNow(java.time.Duration.ofSeconds(5));
-            log.info("已发起集群拨号，目标地址：{}", address);
+                    .connect()
+                    .subscribe(connection -> {
+                        dialBackoffs.remove(address);
+                        log.info("已发起集群拨号，目标地址：{}", address);
+                    }, error -> recordDialFailure(address, error));
         } catch (RuntimeException ex) {
-            log.debug("集群拨号失败，目标地址：{}，异常信息：{}", address, ex.getMessage());
+            recordDialFailure(address, ex);
         }
+    }
+
+    /***
+    * 记录拨号失败并按指数退避推迟下一次尝试，避免不可达节点每轮扫描都重连。
+    * @author wcdk
+    * @param address 对等地址
+    * @param error 失败原因
+    ***/
+    private void recordDialFailure(String address, Throwable error) {
+        int attempts = dialBackoffs.compute(address, (key, previous) -> {
+            int next = previous == null ? 1 : previous.attempts() + 1;
+            long base = Math.max(200L, properties.getCluster().getReconnectDelayMillis());
+            long delay = Math.min(60_000L, base << Math.min(next, 6));
+            return new DialBackoff(next, System.currentTimeMillis() + delay);
+        }).attempts();
+        log.debug("集群拨号失败，目标地址：{}，第 {} 次，异常信息：{}",
+                address, attempts, error.getMessage());
+    }
+
+    /***
+    * 拨号退避状态：累计失败次数与下一次允许拨号的时间戳。
+    * @author wcdk
+    ***/
+    private record DialBackoff(int attempts, long nextAttemptAt) {
     }
 
     /***
@@ -1853,12 +1928,19 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         String configured = properties.getCluster().getNodeId();
         if (configured != null && !configured.isBlank()) {
             this.nodeId = configured.trim();
+            // 回写规范化后的 ID，确保 Broker 与 Cluster 读取到同一份值
+            properties.getCluster().setNodeId(this.nodeId);
             return;
         }
         String generated = "node-" + java.util.UUID.randomUUID().toString().substring(0, 8);
         properties.getCluster().setNodeId(generated);
         this.nodeId = generated;
-        log.info("未配置 node-id，已自动生成节点 ID：{}", generated);
+        if (properties.getCluster().isEnabled()) {
+            log.warn("集群已启用但未配置 node-id，已自动生成节点 ID：{}；"
+                    + "自动生成的 ID 重启后会变化，生产环境请显式配置", generated);
+        } else {
+            log.info("未配置 node-id，已自动生成节点 ID：{}", generated);
+        }
     }
 
     /***

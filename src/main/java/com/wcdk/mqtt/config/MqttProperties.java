@@ -218,6 +218,12 @@ public class MqttProperties {
          */
         private long tombstoneTtlHours = 168;
 
+        /**
+         * 离线节点状态保留小时数，超时后从节点视图清理，避免风险面板长期误报。
+         * 仅清理已离线且超过该时长的节点，在线节点不受影响。
+         */
+        private long nodeStateTtlHours = 24;
+
         /** 心跳间隔毫秒 */
         private long heartbeatIntervalMillis = 5000;
 
