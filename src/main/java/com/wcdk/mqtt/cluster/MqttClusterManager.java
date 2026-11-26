@@ -94,6 +94,8 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     private final AtomicLong retainedBroadcastCount = new AtomicLong();
     /** 普通消息定向转发次数，供控制台观测 */
     private final AtomicLong directedBroadcastCount = new AtomicLong();
+    /** 因超过单帧上限被断开的数据帧数，供控制台观测 */
+    private final AtomicLong oversizedFrames = new AtomicLong();
     /** 集群服务端/客户端 TLS 上下文，未启用 TLS 时为空 */
     private volatile SslContext clusterServerSslContext;
     private volatile SslContext clusterClientSslContext;
@@ -467,6 +469,12 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
             event = objectMapper.readValue(line, ClusterEvent.class);
         } catch (Exception ex) {
             log.warn("集群事件解析失败，远端节点：{}，异常信息：{}", peer.remoteNodeId(), ex.getMessage());
+            // 滑动窗口内的非法帧累计超阈值即断开，避免单连接持续注入垃圾数据消耗解析线程
+            if (peer.recordMalformedFrame()) {
+                log.warn("集群非法帧超过窗口阈值，断开对等连接，远端节点：{}，窗口毫秒：{}",
+                        peer.remoteNodeId(), MqttClusterPeer.MALFORMED_FRAME_WINDOW_MILLIS);
+                peer.close();
+            }
             return;
         }
         if (event == null || event.type() == null) {
@@ -1376,6 +1384,26 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     }
 
     /***
+    * 超帧回调：计数并告警，异常继续上抛由管道关闭连接，避免静默断链。
+    * @author wcdk
+    ***/
+    void onOversizedFrame() {
+        long count = oversizedFrames.incrementAndGet();
+        if (count == 1 || count % 100 == 0) {
+            log.warn("集群收到超过单帧上限的数据，连接将被断开，累计超帧数：{}", count);
+        }
+    }
+
+    /***
+    * 累计超帧断开次数，供控制台观测。
+    * @author wcdk
+    * @return 超帧次数
+    ***/
+    public long oversizedFrameCount() {
+        return oversizedFrames.get();
+    }
+
+    /***
     * 暂存节点不可达期间的跨节点发布，按条数与字节双上限裁剪，超限时丢弃最旧消息并累计告警。
     * @author wcdk
     * @param nodeId 目标节点 ID
@@ -1716,7 +1744,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
                     // 拨号侧同样需要行分帧：asString 只保证按网络读事件切分，不保证一行一帧，
                     // 缺少解码器时大帧或拆包会被截断，导致集群事件静默丢失
                     .doOnChannelInit((connection, channel, remoteAddress) ->
-                            ClusterFraming.addLineDecoder(channel, clusterMaxFrameLength()));
+                            ClusterFraming.addLineDecoder(channel, clusterMaxFrameLength(), this::onOversizedFrame));
             SslContext clientSsl = clusterClientSslContext;
             if (clientSsl != null) {
                 client = client.secure(spec -> spec.sslContext(clientSsl));

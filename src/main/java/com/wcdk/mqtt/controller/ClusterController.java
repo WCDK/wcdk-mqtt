@@ -51,6 +51,7 @@ public class ClusterController {
             data.put("pendingPublishes", clusterManager.pendingPeerPublishCount());
             data.put("pendingPublishBytes", clusterManager.pendingPeerPublishBytes());
             data.put("droppedPublishes", clusterManager.droppedClusterPublishCount());
+            data.put("oversizedFrames", clusterManager.oversizedFrameCount());
             data.put("requireAuth", properties.getCluster().isRequireAuth());
             data.put("tlsEnabled", properties.getCluster().isTlsEnabled());
             data.put("nodes", clusterManager.nodes());

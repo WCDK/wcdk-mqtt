@@ -131,6 +131,24 @@ class MqttClusterHandshakeGateTest {
     }
 
     /***
+    * 验证滑动窗口内非法帧累计超过阈值后断开连接，避免单连接持续注入垃圾数据。
+    * @author wcdk
+    ***/
+    @Test
+    void malformedFramesShouldClosePeerAfterThreshold() throws Exception {
+        String nodeId = uniqueNodeId();
+        try (PeerConnection peer = new PeerConnection(CLUSTER_PORT)) {
+            peer.send(helloJson(nodeId) + "\n");
+            assertThat(peer.readUntil("HELLO_ACK", WAIT_TIMEOUT_MILLIS)).isTrue();
+
+            for (int i = 0; i < MqttClusterPeer.MALFORMED_FRAME_LIMIT; i++) {
+                peer.send("not-a-json-frame-" + i + "\n");
+            }
+            assertThat(peer.awaitClosed(WAIT_TIMEOUT_MILLIS)).isTrue();
+        }
+    }
+
+    /***
     * 轮询等待快照被接收。
     * @author wcdk
     * @param clientId 客户端 ID

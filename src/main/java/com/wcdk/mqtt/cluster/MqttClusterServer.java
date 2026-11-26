@@ -44,7 +44,7 @@ class MqttClusterServer {
         server = tcpServer
                 .doOnChannelInit((connection, channel, remoteAddress) ->
                         // 行解码器必须位于 TLS 处理器之后、Reactor 桥接之前
-                        ClusterFraming.addLineDecoder(channel, maxFrameLength))
+                        ClusterFraming.addLineDecoder(channel, maxFrameLength, manager::onOversizedFrame))
                 .handle(manager::handleConnection)
                 .bindNow();
         log.info("集群通道启动成功，监听地址：{}:{}，TLS：{}",

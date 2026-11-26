@@ -27,6 +27,10 @@ public class MqttClusterPeer {
 
     /** 集群通道出站缓冲上限（帧数），防止对端节点消费过慢导致内存膨胀 */
     private static final int OUTBOUND_BUFFER_LIMIT = 8192;
+    /** 单个滑动窗口内允许的非法帧数，超过即断开连接 */
+    static final int MALFORMED_FRAME_LIMIT = 10;
+    /** 非法帧滑动窗口毫秒数 */
+    static final long MALFORMED_FRAME_WINDOW_MILLIS = 60_000L;
 
     private final Connection connection;
     private final MqttClusterManager manager;
@@ -76,6 +80,10 @@ public class MqttClusterPeer {
      * 心跳、发布、会话同步、管理指令可能来自不同执行体，必须单写者化。
      */
     private final Object sendLock = new Object();
+    /** 非法帧滑动窗口起始时刻 */
+    private long malformedWindowStart = System.currentTimeMillis();
+    /** 当前窗口内非法帧计数 */
+    private int malformedFrames;
 
     MqttClusterPeer(Connection connection,
                     MqttClusterManager manager,
@@ -130,6 +138,20 @@ public class MqttClusterPeer {
     ***/
     boolean isPublishGateClosed() {
         return publishGateClosed;
+    }
+
+    /***
+    * 记录一次非法帧，滑动窗口内超过阈值返回 true 表示应断开连接。
+    * @author wcdk
+    * @return 超过阈值返回 true
+    ***/
+    synchronized boolean recordMalformedFrame() {
+        long now = System.currentTimeMillis();
+        if (now - malformedWindowStart > MALFORMED_FRAME_WINDOW_MILLIS) {
+            malformedWindowStart = now;
+            malformedFrames = 0;
+        }
+        return ++malformedFrames >= MALFORMED_FRAME_LIMIT;
     }
 
     public long lastSeenMillis() {

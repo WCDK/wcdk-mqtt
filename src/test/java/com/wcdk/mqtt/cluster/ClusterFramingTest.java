@@ -1,9 +1,22 @@
 package com.wcdk.mqtt.cluster;
 
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import com.wcdk.mqtt.config.MqttProperties;
+import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.TooLongFrameException;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /***
 * 集群分帧与全量同步分批测试：帧上限需覆盖最坏单会话快照，批次需按字节预算提前切分。
@@ -91,5 +104,52 @@ class ClusterFramingTest {
     void oversizedItemShouldBeSentAloneEvenWhenAboveBudget() {
         assertThat(MqttClusterManager.shouldFlushBatch(0, 0, 2 * 1024 * 1024, 512 * 1024)).isFalse();
         assertThat(MqttClusterManager.shouldFlushBatch(1, 0, 2 * 1024 * 1024, 512 * 1024)).isTrue();
+    }
+
+    /***
+    * 存在 TLS 处理器时，行解码器必须插在 TLS 之后、Reactor 桥接之前，
+    * 否则加密字节会被按行切分或字符串化。
+    * @author wcdk
+    ***/
+    @Test
+    void lineDecoderShouldBeInstalledAfterSslHandler() throws Exception {
+        SslContext sslContext = SslContextBuilder.forClient()
+                .trustManager(InsecureTrustManagerFactory.INSTANCE)
+                .build();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        try {
+            channel.pipeline().addLast("ssl", sslContext.newHandler(UnpooledByteBufAllocator.DEFAULT));
+            channel.pipeline().addLast("bridge", new ChannelInboundHandlerAdapter());
+
+            ClusterFraming.addLineDecoder(channel, 1024);
+
+            List<String> names = channel.pipeline().names();
+            assertThat(names).contains("ssl", "lineDecoder", "bridge");
+            assertThat(names.indexOf("lineDecoder")).isGreaterThan(names.indexOf("ssl"));
+            assertThat(names.indexOf("lineDecoder")).isLessThan(names.indexOf("bridge"));
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    /***
+    * 超过单帧上限的数据触发 TooLongFrameException，并回调超帧计数用于观测。
+    * @author wcdk
+    ***/
+    @Test
+    void oversizedFrameShouldBeCountedAndRejected() {
+        AtomicInteger oversized = new AtomicInteger();
+        EmbeddedChannel channel = new EmbeddedChannel();
+        ClusterFraming.addLineDecoder(channel, 16, oversized::incrementAndGet);
+        byte[] bytes = new byte[64];
+        Arrays.fill(bytes, (byte) 'x');
+        bytes[bytes.length - 1] = '\n';
+        try {
+            assertThatThrownBy(() -> channel.writeInbound(Unpooled.wrappedBuffer(bytes)))
+                    .isInstanceOf(TooLongFrameException.class);
+            assertThat(oversized.get()).isEqualTo(1);
+        } finally {
+            channel.finishAndReleaseAll();
+        }
     }
 }

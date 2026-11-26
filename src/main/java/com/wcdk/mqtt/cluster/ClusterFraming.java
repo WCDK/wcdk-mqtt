@@ -4,8 +4,10 @@ import com.wcdk.mqtt.config.MqttProperties;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.LineBasedFrameDecoder;
+import io.netty.handler.codec.TooLongFrameException;
 import io.netty.handler.ssl.SslHandler;
 
 /***
@@ -53,6 +55,17 @@ final class ClusterFraming {
     * @param maxFrameLength 单帧最大字节数
     ***/
     static void addLineDecoder(Channel channel, int maxFrameLength) {
+        addLineDecoder(channel, maxFrameLength, null);
+    }
+
+    /***
+    * 安装换行分帧解码器，并在超帧时回调计数后断开连接。
+    * @author wcdk
+    * @param channel 目标连接
+    * @param maxFrameLength 单帧最大字节数
+    * @param onOversizedFrame 超帧回调，可为 null
+    ***/
+    static void addLineDecoder(Channel channel, int maxFrameLength, Runnable onOversizedFrame) {
         ChannelPipeline pipeline = channel.pipeline();
         if (pipeline.get(DECODER_NAME) != null) {
             return;
@@ -64,6 +77,18 @@ final class ClusterFraming {
             pipeline.addAfter(sslContext.name(), DECODER_NAME, decoder);
         } else {
             pipeline.addFirst(DECODER_NAME, decoder);
+        }
+        if (onOversizedFrame != null) {
+            // 超帧异常默认会静默断链：在解码器之后拦截计数告警，再继续上抛关闭连接
+            pipeline.addAfter(DECODER_NAME, DECODER_NAME + "-guard", new ChannelInboundHandlerAdapter() {
+                @Override
+                public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+                    if (cause instanceof TooLongFrameException) {
+                        onOversizedFrame.run();
+                    }
+                    ctx.fireExceptionCaught(cause);
+                }
+            });
         }
     }
 }
