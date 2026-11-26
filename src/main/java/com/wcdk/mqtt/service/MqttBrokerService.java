@@ -3,6 +3,12 @@ package com.wcdk.mqtt.service;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import jakarta.annotation.PreDestroy;
 
 import com.wcdk.mqtt.cluster.BrokerJournal;
 import com.wcdk.mqtt.cluster.MqttClusterManager;
@@ -33,6 +39,15 @@ public class MqttBrokerService {
     private final ObjectProvider<MqttClusterManager> clusterManagerProvider;
     private final ObjectProvider<BrokerJournal> journalProvider;
     private final Instant startedAt = Instant.now();
+    /**
+     * 持久化完成后的投递线程：单线程既保证跨消息投递顺序，
+     * 又把本地路由与集群广播从日志刷盘线程、Netty 事件循环中移出。
+     */
+    private final ExecutorService publishExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "mqtt-publish-commit");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     @Autowired
     public MqttBrokerService(MqttProperties properties,
@@ -63,16 +78,28 @@ public class MqttBrokerService {
     }
 
     /***
-    * 发布消息到本节点并同步广播到集群对等节点。
-    * 未达成多数派时拒绝写入，作为协议层闸门的最后一道防线。
+    * 发布消息到本节点并同步广播到集群对等节点，同步等待持久化与投递完成。
+    * 仅供 Web/集群工作线程与测试调用；Netty 事件循环请使用 {@link #publishAsync(MqttBrokerMessage)}。
     * @author wcdk
     * @param message 消息
     * @return 已接受写入返回 true
     ***/
     public boolean publish(MqttBrokerMessage message) {
+        return publishAsync(message).join();
+    }
+
+    /***
+    * 异步发布消息：QoS 大于 0 时先等待本地日志刷盘，再执行本地投递与集群广播。
+    * 返回的 future 完成即代表消息已持久化（如启用）并完成投递，调用方据此发送 MQTT 确认；
+    * 调用线程不会被磁盘 IO 阻塞，避免占用 Netty EventLoop。
+    * @author wcdk
+    * @param message 消息
+    * @return 已接受并完成投递返回 true；校验失败、未达多数派或持久化失败返回 false
+    ***/
+    public CompletableFuture<Boolean> publishAsync(MqttBrokerMessage message) {
         if (message == null || !MqttTopicMatcher.isValidTopicName(message.topic())) {
             log.warn("拒绝发布非法主题消息，主题：{}", message == null ? null : message.topic());
-            return false;
+            return CompletableFuture.completedFuture(false);
         }
         if (!hasQuorum()) {
             MqttClusterManager clusterManager = clusterManagerProvider.getIfAvailable();
@@ -80,24 +107,36 @@ public class MqttBrokerService {
                     message.topic(), message.qos(), message.retained(),
                     clusterManager == null ? 1 : clusterManager.reachableNodeCount(),
                     clusterManager == null ? 1 : clusterManager.quorumSize());
-            return false;
+            return CompletableFuture.completedFuture(false);
         }
         // QoS 大于 0 的消息先落盘再确认：崩溃回放时即使尚未投递也能重建离线队列
-        if (message.qos() > 0) {
-            BrokerJournal journal = journal();
-            if (journal != null && journal.isFailed()) {
-                log.error("本地状态日志写入失败，拒绝持久写入，主题：{}", message.topic());
-                return false;
-            }
-            if (journal != null && journal.isRunning()) {
-                try {
-                    journal.appendMessage(message);
-                } catch (IllegalStateException ex) {
-                    log.error("消息持久化失败，拒绝确认，主题：{}，异常信息：{}", message.topic(), ex.getMessage());
-                    return false;
-                }
-            }
+        BrokerJournal journal = journal();
+        if (message.qos() > 0 && journal != null && journal.isFailed()) {
+            log.error("本地状态日志写入失败，拒绝持久写入，主题：{}", message.topic());
+            return CompletableFuture.completedFuture(false);
         }
+        if (message.qos() > 0 && journal != null && journal.isRunning()) {
+            long timeout = Math.max(100, properties.getPersistence().getFlushTimeoutMillis());
+            return journal.appendMessageAsync(message)
+                    .orTimeout(timeout, TimeUnit.MILLISECONDS)
+                    .thenApplyAsync(ignored -> deliver(message), publishExecutor)
+                    .exceptionally(ex -> {
+                        log.error("消息持久化失败，拒绝确认，主题：{}，异常信息：{}",
+                                message.topic(), ex.getMessage());
+                        return false;
+                    });
+        }
+        // 无需持久化：保持既有同步投递语义
+        return CompletableFuture.completedFuture(deliver(message));
+    }
+
+    /***
+    * 本地投递并广播到集群，供持久化完成后或无需持久化时调用。
+    * @author wcdk
+    * @param message 消息
+    * @return 恒为 true
+    ***/
+    private boolean deliver(MqttBrokerMessage message) {
         // 本地投递（含保留消息与离线缓冲）
         registry.deliver(message);
         // 集群广播，对等节点收到后仅做本地投递，不再回环广播
@@ -106,6 +145,15 @@ public class MqttBrokerService {
             clusterManager.broadcastPublish(message);
         }
         return true;
+    }
+
+    /***
+    * 停止投递线程，避免应用关闭后仍处理持久化回调。
+    * @author wcdk
+    ***/
+    @PreDestroy
+    public void shutdown() {
+        publishExecutor.shutdownNow();
     }
 
     private BrokerJournal journal() {

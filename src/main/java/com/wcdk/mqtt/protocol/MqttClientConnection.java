@@ -437,11 +437,14 @@ public class MqttClientConnection implements MqttConnectionHandle {
             case 0 -> brokerService.publish(brokerMessage);
             case 1 -> {
                 if (!current.isInboundQos1Duplicate(packetId, duplicate)) {
-                    brokerService.publish(brokerMessage);
+                    // 异步等待落盘与投递完成后再确认，避免在事件循环上阻塞磁盘 IO
+                    String publishTopic = topic;
+                    brokerService.publishAsync(brokerMessage).whenComplete((accepted, error) ->
+                            completePublishAck(1, packetId, accepted, error, publishTopic));
                 } else {
                     log.debug("QoS 1 重复发布报文被去重，客户端ID：{}，包ID：{}", current.clientId(), packetId);
+                    ackPublish(1, packetId, (byte) 0);
                 }
-                ackPublish(1, packetId, (byte) 0);
             }
             case 2 -> {
                 // 保存消息等待 PUBREL，重复的 PUBREC 仅重发回执；
@@ -509,6 +512,35 @@ public class MqttClientConnection implements MqttConnectionHandle {
     }
 
     /***
+    * 持久化/投递结果回调：成功时按 QoS 回确认，失败时 v5 回原因码、v3 断开触发客户端重试。
+    * 回调可能运行在日志刷盘或投递线程，emit 自身保证出站写入串行化。
+    * @author wcdk
+    * @param qos 入站 QoS（1 回 PUBACK，2 回 PUBCOMP）
+    * @param packetId 包 ID
+    * @param accepted 是否已持久化并投递
+    * @param error 失败异常，可为 null
+    * @param topic 主题，仅用于日志
+    ***/
+    private void completePublishAck(int qos, int packetId, Boolean accepted, Throwable error, String topic) {
+        MqttSession current = session;
+        if (error != null) {
+            log.error("消息持久化或投递失败，拒绝确认，客户端ID：{}，主题：{}，异常信息：{}",
+                    current == null ? null : current.clientId(), topic, error.getMessage());
+        }
+        if (!Boolean.TRUE.equals(accepted)) {
+            if (protocolLevel >= 5) {
+                ackPublish(qos, packetId, (byte) 0x97);
+            } else {
+                log.warn("消息未被接受，断开旧版协议客户端以触发重试，客户端ID：{}，主题：{}",
+                        current == null ? null : current.clientId(), topic);
+                close();
+            }
+            return;
+        }
+        ackPublish(qos, packetId, (byte) 0);
+    }
+
+    /***
     * 处理 PUBACK，确认 QoS 1 出站消息。
     * @author wcdk
     * @param message PUBACK 报文
@@ -551,21 +583,16 @@ public class MqttClientConnection implements MqttConnectionHandle {
             return;
         }
         MqttBrokerMessage stored = current.removeInboundQos2(header.messageId());
-        boolean rejectedByQuorum = stored != null && !brokerService.hasQuorum();
-        if (rejectedByQuorum) {
-            // 多数派闸门：QoS2 第二阶段同样拒绝写入，避免少数派通过延迟确认绕过限制
-            log.warn("集群未达成多数派，丢弃 QoS2 发布，客户端ID：{}，主题：{}",
-                    current.clientId(), stored.topic());
-            stored = null;
+        if (stored == null) {
+            emit(new MqttMessage(new MqttFixedHeader(
+                    io.netty.handler.codec.mqtt.MqttMessageType.PUBCOMP, false,
+                    MqttQoS.AT_MOST_ONCE, false, 0),
+                    new MqttPubReplyMessageVariableHeader(header.messageId(), (byte) 0, NO_PROPERTIES)));
+            return;
         }
-        if (stored != null) {
-            brokerService.publish(stored);
-        }
-        byte reasonCode = rejectedByQuorum && protocolLevel >= 5 ? (byte) 0x97 : (byte) 0;
-        emit(new MqttMessage(new MqttFixedHeader(
-                io.netty.handler.codec.mqtt.MqttMessageType.PUBCOMP, false,
-                MqttQoS.AT_MOST_ONCE, false, 0),
-                new MqttPubReplyMessageVariableHeader(header.messageId(), reasonCode, NO_PROPERTIES)));
+        // 与 QoS1 一致：落盘与投递完成后再回 PUBCOMP，避免在事件循环上等待磁盘
+        brokerService.publishAsync(stored).whenComplete((accepted, error) ->
+                completePublishAck(2, header.messageId(), accepted, error, stored.topic()));
     }
 
     /***
@@ -788,7 +815,13 @@ public class MqttClientConnection implements MqttConnectionHandle {
                 current.setWillMessage(null);
                 log.info("连接异常断开，发布遗嘱消息，客户端ID：{}，遗嘱主题：{}",
                         current.clientId(), will.topic());
-                brokerService.publish(will);
+                // 断连清理路径可能位于事件循环：异步发布，失败仅记录日志
+                brokerService.publishAsync(will).whenComplete((accepted, error) -> {
+                    if (error != null || !Boolean.TRUE.equals(accepted)) {
+                        log.warn("遗嘱消息发布失败，客户端ID：{}，主题：{}，异常信息：{}",
+                                current.clientId(), will.topic(), error == null ? "未接受" : error.getMessage());
+                    }
+                });
             }
         }
         log.info("客户端连接已释放，客户端ID：{}，远端地址：{}", current.clientId(), remoteAddress);

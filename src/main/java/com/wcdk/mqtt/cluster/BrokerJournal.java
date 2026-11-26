@@ -259,12 +259,24 @@ public class BrokerJournal implements SmartLifecycle, MqttSessionListener {
 
     /***
     * 消息在确认前必须落盘：QoS 大于 0 时同步等待组提交完成。
+    * 仅供非事件循环线程调用；Netty IO 线程应使用 {@link #appendMessageAsync(MqttBrokerMessage)}。
     * @author wcdk
     * @param message 待发布消息
     ***/
     public void appendMessage(MqttBrokerMessage message) {
+        await(appendMessageAsync(message));
+    }
+
+    /***
+    * 异步提交一条消息，返回的 future 在组提交刷盘完成后完成。
+    * 调用线程不会被阻塞，供 MQTT 事件循环在投递与确认前等待持久化。
+    * @author wcdk
+    * @param message 待发布消息
+    * @return 刷盘完成信号；无需持久化时立即完成
+    ***/
+    public CompletableFuture<Void> appendMessageAsync(MqttBrokerMessage message) {
         if (!running || message == null || message.qos() <= 0) {
-            return;
+            return CompletableFuture.completedFuture(null);
         }
         ObjectNode node = objectMapper.createObjectNode();
         node.put("t", TYPE_MESSAGE);
@@ -272,7 +284,7 @@ public class BrokerJournal implements SmartLifecycle, MqttSessionListener {
         node.put("topic", message.topic());
         node.put("p", encodePayload(message.payload()));
         node.put("q", message.qos());
-        await(submit(node, true));
+        return submit(node, true);
     }
 
     /***

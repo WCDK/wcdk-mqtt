@@ -38,36 +38,39 @@ public class PublishController {
     @PostMapping("/publish")
     public Mono<ApiResponse<Map<String, Object>>> publish(@RequestBody PublishRequest request) {
         return Mono.fromSupplier(() -> {
-            if (request == null || !StringUtils.hasText(request.topic())) {
-                throw new IllegalArgumentException("主题不能为空");
-            }
-            String topic = request.topic().trim();
-            if (!MqttTopicMatcher.isValidTopicName(topic)) {
-                throw new IllegalArgumentException("主题名称不合法（不允许包含通配符）：" + topic);
-            }
-            int qos = request.qos() == null ? 0 : request.qos();
-            if (qos < 0 || qos > 2) {
-                throw new IllegalArgumentException("QoS 只能为 0、1 或 2");
-            }
-            byte[] payload = decodePayload(request);
-            boolean retained = Boolean.TRUE.equals(request.retained());
-            MqttBrokerMessage message = new MqttBrokerMessage(null, topic, payload, qos, retained);
-
-            boolean directDelivered = false;
-            if (StringUtils.hasText(request.clientId())) {
-                directDelivered = brokerService.publishToClient(request.clientId().trim(), message);
-            } else {
-                brokerService.publish(message);
-            }
-            Map<String, Object> data = new LinkedHashMap<>();
-            data.put("messageId", message.messageId());
-            data.put("topic", topic);
-            data.put("qos", qos);
-            data.put("retained", retained);
-            data.put("targetClientId", request.clientId());
-            data.put("directDelivered", directDelivered);
-            return ApiResponse.ok(data);
-        });
+                    if (request == null || !StringUtils.hasText(request.topic())) {
+                        throw new IllegalArgumentException("主题不能为空");
+                    }
+                    String topic = request.topic().trim();
+                    if (!MqttTopicMatcher.isValidTopicName(topic)) {
+                        throw new IllegalArgumentException("主题名称不合法（不允许包含通配符）：" + topic);
+                    }
+                    int qos = request.qos() == null ? 0 : request.qos();
+                    if (qos < 0 || qos > 2) {
+                        throw new IllegalArgumentException("QoS 只能为 0、1 或 2");
+                    }
+                    byte[] payload = decodePayload(request);
+                    boolean retained = Boolean.TRUE.equals(request.retained());
+                    return new MqttBrokerMessage(null, topic, payload, qos, retained);
+                })
+                // 等待落盘与投递完成，但不阻塞 WebFlux 事件循环
+                .flatMap(message -> {
+                    boolean targeted = StringUtils.hasText(request.clientId());
+                    java.util.concurrent.CompletableFuture<Boolean> completion = targeted
+                            ? java.util.concurrent.CompletableFuture.completedFuture(
+                                    brokerService.publishToClient(request.clientId().trim(), message))
+                            : brokerService.publishAsync(message);
+                    return Mono.fromFuture(completion).map(accepted -> {
+                        Map<String, Object> data = new LinkedHashMap<>();
+                        data.put("messageId", message.messageId());
+                        data.put("topic", message.topic());
+                        data.put("qos", message.qos());
+                        data.put("retained", message.retained());
+                        data.put("targetClientId", request.clientId());
+                        data.put("directDelivered", targeted && Boolean.TRUE.equals(accepted));
+                        return ApiResponse.ok(data);
+                    });
+                });
     }
 
     private byte[] decodePayload(PublishRequest request) {
