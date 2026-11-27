@@ -311,6 +311,25 @@ class MqttSessionTest {
         assertThat(session.publishedTopics()).contains("it/published");
     }
 
+    /***
+    * 验证 PUBREC 失败原因码可终止出站 QoS2 流程，待确认记录被删除且不可重复终止。
+    * @author wcdk
+    ***/
+    @Test
+    void abortOutboundQos2ShouldRemovePendingMessage() {
+        MqttSession session = new MqttSession("qos2-abort", true, null, "node-1");
+        session.attach(new StubHandle());
+
+        int packetId = session.sendPublish(new MqttBrokerMessage(null, "it/qos2-abort",
+                "x".getBytes(StandardCharsets.UTF_8), 2, false), 2, false);
+        assertThat(packetId).isPositive();
+        assertThat(session.onOutboundQos2PubRec(packetId)).isTrue();
+
+        assertThat(session.abortOutboundQos2(packetId)).isNotNull();
+        assertThat(session.outboundPendingCount()).isZero();
+        assertThat(session.abortOutboundQos2(packetId)).isNull();
+    }
+
     private static final class StubHandle implements MqttConnectionHandle {
 
         private boolean closed;

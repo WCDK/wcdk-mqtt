@@ -1,5 +1,8 @@
 package com.wcdk.mqtt.protocol;
 
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
@@ -47,6 +50,36 @@ class MqttProtocolIntegrationTest {
     @BeforeEach
     void setUp() {
         brokerUrl = "tcp://127.0.0.1:" + brokerServer.port();
+    }
+
+    /***
+    * 验证 MQTT5 空客户端 ID 且 CleanStart=0 时按规范拒绝，CONNACK 原因码为 0x85。
+    * 使用原始套接字构造 CONNECT，避免依赖客户端库对非法包的拦截。
+    * @author wcdk
+    ***/
+    @Test
+    void mqtt5EmptyClientIdWithCleanStartFalseShouldBeRejected() throws Exception {
+        byte[] connect = new byte[]{
+                0x10, 0x0D,                         // CONNECT，剩余长度 13
+                0x00, 0x04, 'M', 'Q', 'T', 'T',     // 协议名
+                0x05,                                // 协议级别 5
+                0x00,                                // 连接标志：CleanStart=0
+                0x00, 0x3C,                          // 保持连接 60 秒
+                0x00,                                // 属性长度 0
+                0x00, 0x00                           // 空客户端 ID
+        };
+        try (Socket socket = new Socket("127.0.0.1", brokerServer.port())) {
+            socket.setSoTimeout(5000);
+            OutputStream output = socket.getOutputStream();
+            output.write(connect);
+            output.flush();
+
+            InputStream input = socket.getInputStream();
+            byte[] connAck = input.readNBytes(4);
+            assertThat(connAck).hasSize(4);
+            assertThat(connAck[0] & 0xFF).isEqualTo(0x20);
+            assertThat(connAck[3] & 0xFF).isEqualTo(0x85);
+        }
     }
 
     /***

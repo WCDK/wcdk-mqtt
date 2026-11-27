@@ -206,9 +206,11 @@ public class MqttClientConnection implements MqttConnectionHandle {
         boolean cleanSession = variableHeader.isCleanSession();
         String clientId = payload.clientIdentifier() == null ? "" : payload.clientIdentifier().trim();
         if (clientId.isEmpty()) {
-            if (!cleanSession && protocolLevel < 5) {
-                log.warn("旧版协议要求持久会话必须携带客户端 ID，远端地址：{}", remoteAddress);
-                sendConnAck(REFUSED_IDENTIFIER, false);
+            // 空客户端 ID 仅在 CleanStart/CleanSession=1 时允许由服务端分配；
+            // 持久会话（CleanStart=0）必须携带 ID，MQTT5 回 0x85
+            if (!cleanSession) {
+                log.warn("持久会话要求携带客户端 ID，远端地址：{}，协议级别：{}", remoteAddress, protocolLevel);
+                sendConnAck(identifierInvalidReturnCode(), false);
                 completeOutboundAndClose();
                 return;
             }
@@ -216,7 +218,7 @@ public class MqttClientConnection implements MqttConnectionHandle {
         }
         if (clientId.length() > properties.getBroker().getMaxClientIdLength()) {
             log.warn("客户端 ID 超长被拒绝，客户端ID：{}，远端地址：{}", clientId, remoteAddress);
-            sendConnAck(REFUSED_IDENTIFIER, false);
+            sendConnAck(identifierInvalidReturnCode(), false);
             completeOutboundAndClose();
             return;
         }
@@ -567,6 +569,15 @@ public class MqttClientConnection implements MqttConnectionHandle {
         if (current == null || !(message.variableHeader() instanceof MqttMessageIdVariableHeader header)) {
             return;
         }
+        // MQTT5 PUBREC 失败原因码（>=0x80）：终止发送流程，不再回 PUBREL
+        if (message.variableHeader() instanceof MqttPubReplyMessageVariableHeader reply
+                && reply.reasonCode() >= 0x80) {
+            MqttBrokerMessage aborted = current.abortOutboundQos2(header.messageId());
+            log.warn("QoS2 出站消息被接收方拒绝，客户端ID：{}，包ID：{}，原因码：{}，主题：{}",
+                    current.clientId(), header.messageId(), reply.reasonCode() & 0xFF,
+                    aborted == null ? null : aborted.topic());
+            return;
+        }
         if (current.onOutboundQos2PubRec(header.messageId())) {
             sendPubRel(header.messageId());
         }
@@ -637,7 +648,7 @@ public class MqttClientConnection implements MqttConnectionHandle {
         var subAckBuilder = MqttMessageBuilders.subAck()
                 .packetId(packetId)
                 .properties(NO_PROPERTIES);
-        List<String> grantedFilters = new ArrayList<>();
+        List<GrantedSubscription> grantedFilters = new ArrayList<>();
         for (MqttTopicSubscription subscription : subscriptions) {
             String topicFilter = subscription.topicName();
             int requestedQos = subscription.qualityOfService().value();
@@ -649,16 +660,28 @@ public class MqttClientConnection implements MqttConnectionHandle {
                 continue;
             }
             current.subscribe(topicFilter, requestedQos);
-            grantedFilters.add(topicFilter);
+            grantedFilters.add(new GrantedSubscription(topicFilter, requestedQos));
             subAckBuilder.addGrantedQos(MqttQoS.valueOf(requestedQos));
-            // 按规范向新订阅补发匹配的保留消息
-            registry.sendRetained(current, topicFilter, requestedQos);
         }
+        // 规范要求 SUBACK 先于该订阅的保留消息，避免客户端在收到确认前收到 PUBLISH
         emit(subAckBuilder.build());
+        for (GrantedSubscription granted : grantedFilters) {
+            registry.sendRetained(current, granted.filter(), granted.qos());
+        }
         if (!grantedFilters.isEmpty()) {
             registry.notifySessionChanged(current);
-            log.info("客户端完成订阅，客户端ID：{}，订阅主题：{}", current.clientId(), grantedFilters);
+            log.info("客户端完成订阅，客户端ID：{}，订阅主题：{}", current.clientId(),
+                    grantedFilters.stream().map(GrantedSubscription::filter).toList());
         }
+    }
+
+    /***
+    * 已授予的订阅项，用于在 SUBACK 之后补发保留消息。
+    * @author wcdk
+    * @param filter 主题过滤器
+    * @param qos 授予的 QoS
+    ***/
+    private record GrantedSubscription(String filter, int qos) {
     }
 
     /***
@@ -734,6 +757,7 @@ public class MqttClientConnection implements MqttConnectionHandle {
     ***/
     private void handleDisconnect(MqttMessage message) {
         MqttSession current = session;
+        boolean publishWill = false;
         if (current != null) {
             current.touch();
             // MQTT5 允许在 DISCONNECT 中改写会话过期时间，未携带则沿用 CONNECT 的取值
@@ -743,14 +767,17 @@ public class MqttClientConnection implements MqttConnectionHandle {
                 if (expiry != null) {
                     current.setSessionExpirySeconds(expiry);
                 }
+                // 原因码 0x04：正常断开但要求服务端发布遗嘱
+                publishWill = header.reasonCode() == 0x04;
             }
         }
-        this.gracefulDisconnect = true;
-        if (current != null) {
+        // 0x04 语义等同异常断开：保留遗嘱，交由 cleanup 发布
+        this.gracefulDisconnect = !publishWill;
+        if (current != null && !publishWill) {
             current.markGracefulDisconnect();
         }
-        log.info("客户端正常断开连接，客户端ID：{}，远端地址：{}",
-                current == null ? null : current.clientId(), remoteAddress);
+        log.info("客户端断开连接，客户端ID：{}，发布遗嘱：{}，远端地址：{}",
+                current == null ? null : current.clientId(), publishWill, remoteAddress);
         // 完成出站汇聚点，刷完剩余报文后由写链路关闭连接
         completeOutbound();
     }
@@ -793,6 +820,17 @@ public class MqttClientConnection implements MqttConnectionHandle {
         return protocolLevel >= 5
                 ? MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_BUSY
                 : MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_UNAVAILABLE;
+    }
+
+    /***
+    * 客户端 ID 非法时使用的原因码：MQTT5 返回 0x85，旧协议返回标识符拒绝。
+    * @author wcdk
+    * @return CONNACK 返回码
+    ***/
+    private MqttConnectReturnCode identifierInvalidReturnCode() {
+        return protocolLevel >= 5
+                ? MqttConnectReturnCode.CONNECTION_REFUSED_CLIENT_IDENTIFIER_NOT_VALID
+                : MqttConnectReturnCode.CONNECTION_REFUSED_IDENTIFIER_REJECTED;
     }
 
     /***

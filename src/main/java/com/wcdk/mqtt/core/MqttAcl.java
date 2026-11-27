@@ -126,7 +126,12 @@ public class MqttAcl {
         if (!MqttTopicMatcher.isValidTopicFilter(aclFilter) || !MqttTopicMatcher.isValidTopicFilter(requestedFilter)) {
             return false;
         }
-        if (aclFilter.equals(requestedFilter) || "#".equals(aclFilter)) {
+        // 与 TopicMatcher 对齐：$ 开头的系统主题只能被同样以 $ 开头的规则覆盖，
+        // 避免 "#" 或 "+/#" 规则意外授权 $SYS 订阅
+        if (requestedFilter.charAt(0) == '$' && aclFilter.charAt(0) != '$') {
+            return false;
+        }
+        if (aclFilter.equals(requestedFilter)) {
             return true;
         }
         String[] aclLevels = aclFilter.split("/", -1);

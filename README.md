@@ -406,6 +406,9 @@ wcdk:
 | `cluster.tls-key-path` | 空 | 私钥 PEM（PKCS#8）路径 |
 | `cluster.tls-trust-cert-path` | 空 | 互信 CA，配置后要求客户端证书 |
 | `cluster.tombstone-ttl-hours` | `168` | 删除墓碑保留小时数 |
+| `cluster.node-state-ttl-hours` | `24` | 离线节点状态保留小时数，超时从节点视图清理 |
+| `cluster.pending-publish-max-messages` | `1024` | 单节点待补发消息条数上限 |
+| `cluster.pending-publish-max-bytes` | `16777216` | 单节点待补发消息字节上限（16 MiB） |
 | `cluster.heartbeat-interval-millis` | `5000` | 心跳间隔 |
 | `cluster.node-timeout-millis` | `15000` | 节点下线判定超时 |
 | `cluster.reconnect-delay-millis` | `3000` | 断线重连间隔 |
@@ -498,11 +501,13 @@ quorum = expected-nodes / 2 + 1
 | 单写者串行化 | 集群连接与客户端连接的出站写入均由单写者锁串行化，避免 `FAIL_NON_SERIALIZED` 丢包 |
 | 行分帧 | 集群通道双向使用换行分帧解码器，任意大小的 JSON 帧被 TCP 拆分或合并时都不会截断、粘连 |
 | 认证前置 | 集群连接在 HELLO 认证通过前只允许握手报文，认证后重复握手直接断开，防止未认证事件注入 |
-| 有界缓冲 | 客户端出站 256 条、集群事件队列 4096 条，超限断开慢消费者，防止内存膨胀 |
+| 有界缓冲 | 客户端出站 256 条、集群事件队列 4096 条；跨节点补发按条数 1024 与字节 16 MiB 双上限裁剪 |
+| 异常帧防御 | 超过单帧上限立即断开并累计 `oversizedFrames`；60 秒窗口内非法帧超过 10 次断开对等连接 |
+| 非阻塞拨号 | 对等连接使用异步 `connect()`，失败按地址指数退避，上限 60 秒，不占用扫描线程 |
 | 背压触发重同步 | 集群事件队列溢出时断开对等连接，重连后全量同步恢复一致性 |
 | 会话版本 | 会话状态版本以时间种子初始化，节点重启后新版本仍高于历史版本 |
 | 保留消息版本 | 本地版本时钟会采纳远端高版本，降低节点时钟偏差导致的覆盖丢失 |
-| 删除墓碑 | 保留消息与会话删除保留 7 天，避免离线节点回归复活旧数据 |
+| 删除墓碑 | 保留消息与会话删除默认保留 7 天，按删除发生时间清理，避免离线节点回归复活旧数据 |
 | 锁顺序 | `registrationLock → routingIndexLock → sessionLock → sendLock`，无反向获取路径 |
 | 优雅停机 | Spring Boot graceful shutdown，等待连接与出站队列收敛 |
 | 健康检查 | 容器健康检查探测 MQTT 端口，避免仅检测 JVM 存活 |
@@ -569,7 +574,7 @@ src/test/java/com/wcdk/mqtt   单元测试与集成测试
 5. **显式固定成员数**：三节点集群设置 `expected-nodes: 3`，避免动态发现导致多数派误判。
 6. **按业务收紧负载上限**：默认单条消息 64KB，如业务需要大消息再单独放宽。
 7. **合理设置墓碑窗口**：`tombstone-ttl-hours` 必须大于节点最长允许离线时间。
-8. **监控关键指标**：`/api/cluster` 的 `pendingPublishes`、`droppedPublishes`、`hasQuorum`，以及 `/api/cluster/risk` 的风险分。
+8. **监控关键指标**：`/api/cluster` 的 `pendingPublishes`、`pendingPublishBytes`、`droppedPublishes`、`oversizedFrames`、`hasQuorum`，以及 `/api/cluster/risk` 的风险分。
 9. **容量规划**：大连接场景请先按 `CAPACITY-ASSESSMENT-90K.md` 做分阶段压测，再调整 JVM 与操作系统参数。
 
 ---

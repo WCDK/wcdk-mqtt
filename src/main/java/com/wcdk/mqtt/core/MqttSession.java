@@ -493,6 +493,24 @@ public class MqttSession {
     }
 
     /***
+    * 收到 PUBREC 失败原因码时终止出站 QoS2 流程：删除待确认记录且不再发送 PUBREL。
+    * @author wcdk
+    * @param packetId 包 ID
+    * @return 被终止的消息，未命中返回 null
+    ***/
+    public synchronized MqttBrokerMessage abortOutboundQos2(int packetId) {
+        PendingOutbound pending = outboundPending.get(packetId);
+        if (pending == null) {
+            return null;
+        }
+        if (!STATE_WAITING_PUBREC.equals(pending.state()) && !STATE_WAITING_PUBCOMP.equals(pending.state())) {
+            return null;
+        }
+        outboundPending.remove(packetId);
+        return pending.message();
+    }
+
+    /***
     * 重连后重放所有出站待确认消息，QoS 2 已进入第二步的改发 PUBREL。
     * @author wcdk
     ***/
