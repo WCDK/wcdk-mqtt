@@ -306,7 +306,7 @@ curl -X POST http://localhost:38082/api/publish \
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/api/cluster` | 集群节点、多数派、补发/丢弃计数、认证与 TLS 状态 |
+| GET | `/api/cluster` | 集群节点、多数派、补发/丢弃计数、异常帧与墓碑计数、认证与 TLS 状态 |
 | GET | `/api/cluster/risk` | 完整脑裂风险评估 |
 | GET | `/api/cluster/risk/refresh` | 刷新风险评估 |
 | GET | `/api/cluster/risk/nodes` | 节点详细状态 |
@@ -574,7 +574,7 @@ src/test/java/com/wcdk/mqtt   单元测试与集成测试
 5. **显式固定成员数**：三节点集群设置 `expected-nodes: 3`，避免动态发现导致多数派误判。
 6. **按业务收紧负载上限**：默认单条消息 64KB，如业务需要大消息再单独放宽。
 7. **合理设置墓碑窗口**：`tombstone-ttl-hours` 必须大于节点最长允许离线时间。
-8. **监控关键指标**：`/api/cluster` 的 `pendingPublishes`、`pendingPublishBytes`、`droppedPublishes`、`oversizedFrames`、`hasQuorum`，以及 `/api/cluster/risk` 的风险分。
+8. **监控关键指标**：`/api/cluster` 的 `pendingPublishes`、`pendingPublishBytes`、`droppedPublishes`、`oversizedFrames`、`malformedFrames`、`sessionTombstones`、`hasQuorum`，以及 `/api/cluster/risk` 的风险分。
 9. **容量规划**：大连接场景请先按 `CAPACITY-ASSESSMENT-90K.md` 做分阶段压测，再调整 JVM 与操作系统参数。
 
 ---

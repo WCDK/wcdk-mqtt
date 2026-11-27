@@ -5,6 +5,7 @@ import java.util.Map;
 
 import com.wcdk.mqtt.cluster.MqttClusterManager;
 import com.wcdk.mqtt.config.MqttProperties;
+import com.wcdk.mqtt.core.MqttSessionRegistry;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -20,10 +21,14 @@ public class ClusterController {
 
     private final MqttClusterManager clusterManager;
     private final MqttProperties properties;
+    private final MqttSessionRegistry registry;
 
-    public ClusterController(MqttClusterManager clusterManager, MqttProperties properties) {
+    public ClusterController(MqttClusterManager clusterManager,
+                             MqttProperties properties,
+                             MqttSessionRegistry registry) {
         this.clusterManager = clusterManager;
         this.properties = properties;
+        this.registry = registry;
     }
 
     /***
@@ -52,6 +57,8 @@ public class ClusterController {
             data.put("pendingPublishBytes", clusterManager.pendingPeerPublishBytes());
             data.put("droppedPublishes", clusterManager.droppedClusterPublishCount());
             data.put("oversizedFrames", clusterManager.oversizedFrameCount());
+            data.put("malformedFrames", clusterManager.malformedFrameCount());
+            data.put("sessionTombstones", registry.removedSnapshotEntries().size());
             data.put("requireAuth", properties.getCluster().isRequireAuth());
             data.put("tlsEnabled", properties.getCluster().isTlsEnabled());
             data.put("nodes", clusterManager.nodes());

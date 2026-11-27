@@ -98,6 +98,8 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     private final AtomicLong directedBroadcastCount = new AtomicLong();
     /** 因超过单帧上限被断开的数据帧数，供控制台观测 */
     private final AtomicLong oversizedFrames = new AtomicLong();
+    /** 解析失败的集群帧总数，供控制台观测 */
+    private final AtomicLong malformedFrames = new AtomicLong();
     /** 集群服务端/客户端 TLS 上下文，未启用 TLS 时为空 */
     private volatile SslContext clusterServerSslContext;
     private volatile SslContext clusterClientSslContext;
@@ -475,6 +477,7 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
         } catch (Exception ex) {
             log.warn("集群事件解析失败，远端节点：{}，异常信息：{}", peer.remoteNodeId(), ex.getMessage());
             // 滑动窗口内的非法帧累计超阈值即断开，避免单连接持续注入垃圾数据消耗解析线程
+            malformedFrames.incrementAndGet();
             if (peer.recordMalformedFrame()) {
                 log.warn("集群非法帧超过窗口阈值，断开对等连接，远端节点：{}，窗口毫秒：{}",
                         peer.remoteNodeId(), MqttClusterPeer.MALFORMED_FRAME_WINDOW_MILLIS);
@@ -1438,6 +1441,15 @@ public class MqttClusterManager implements SmartLifecycle, MqttSessionListener {
     ***/
     public long oversizedFrameCount() {
         return oversizedFrames.get();
+    }
+
+    /***
+    * 累计解析失败的集群帧数，供控制台观测。
+    * @author wcdk
+    * @return 非法帧总数
+    ***/
+    public long malformedFrameCount() {
+        return malformedFrames.get();
     }
 
     /***

@@ -190,7 +190,11 @@ class ConsoleApiIntegrationTest {
                 .expectStatus().isOk()
                 .expectBody()
                 .jsonPath("$.code").isEqualTo(0)
-                .jsonPath("$.data.enabled").isEqualTo(false);
+                .jsonPath("$.data.enabled").isEqualTo(false)
+                .jsonPath("$.data.pendingPublishBytes").exists()
+                .jsonPath("$.data.oversizedFrames").exists()
+                .jsonPath("$.data.malformedFrames").exists()
+                .jsonPath("$.data.sessionTombstones").exists();
 
         client.get().uri("/index.html")
                 .header(HttpHeaders.AUTHORIZATION, auth)
